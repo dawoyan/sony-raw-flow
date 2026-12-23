@@ -98,4 +98,34 @@ final class SonyAFKitTests: XCTestCase {
         for tag in UInt16(0x9400)...UInt16(0x94ff) { XCTAssertTrue(SonyMakerNoteReader.isSkipped(tag)) }
     }
 
+    func testStandardExifAndRawProvenance() throws {
+        var d = synthetic()
+        func put(_ at: Int, _ value: UInt32, _ size: Int) {
+            for i in 0..<size { d[at+i] = UInt8((value >> (8*i)) & 255) }
+        }
+        func entry(_ at: Int, _ tag: UInt32, _ type: UInt32, _ count: UInt32, _ value: UInt32) {
+            put(at, tag, 2); put(at+2, type, 2); put(at+4, count, 4); put(at+8, value, 4)
+        }
+        put(128, 7, 2)
+        entry(142, 0x829a, 5, 1, 540); entry(154, 0x829d, 5, 1, 548)
+        entry(166, 0x920a, 5, 1, 556); entry(178, 0x8827, 3, 1, 800)
+        entry(190, 0xa434, 2, 7, 564); entry(202, 0x9003, 2, 6, 572)
+        put(540,1,4); put(544,250,4); put(548,28,4); put(552,10,4); put(556,50,4); put(560,1,4)
+        d.replaceSubrange(564..<571, with: Array("Lens X\0".utf8))
+        d.replaceSubrange(572..<578, with: Array("2026!\0".utf8))
+        let r = try read(d)
+        XCTAssertEqual(r.info.shutter ?? 0, 1.0/250, accuracy: 1e-10)
+        XCTAssertEqual(r.info.aperture ?? 0, 2.8, accuracy: 1e-10)
+        XCTAssertEqual(r.info.focalLength, 50); XCTAssertEqual(r.info.iso, 800)
+        XCTAssertEqual(r.info.lens, "Lens X"); XCTAssertEqual(r.info.date, "2026!")
+        XCTAssertEqual(r.info.metadataSources["shutter"]?.tag, 0x829a)
+    }
+    func testRotationAndInvalidPoints() {
+        let p = AFCoordinateMapper.map(AFPoint(x: 0.75, y: 0.5), orientation: 1, rotationRadians: .pi/2)
+        XCTAssertEqual(p?.x ?? -1, 0.5, accuracy: 1e-8)
+        XCTAssertEqual(p?.y ?? -1, 0.75, accuracy: 1e-8)
+        XCTAssertNil(AFCoordinateMapper.map(AFPoint(x: -0.1, y: 0.5), orientation: 1))
+        XCTAssertNil(AFCoordinateMapper.map(AFPoint(x: 0.1, y: 0.1), orientation: 1, crop: AFRect(x: 0.2, y: 0.2, width: 0.5, height: 0.5)))
+    }
+
 }
