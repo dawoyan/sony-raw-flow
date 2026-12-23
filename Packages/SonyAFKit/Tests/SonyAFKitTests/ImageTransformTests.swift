@@ -30,4 +30,19 @@ final class ImageTransformTests: XCTestCase {
         let center = try XCTUnwrap(t.forward(.init(x: 0.5,y: 0.5)))
         XCTAssertEqual(center.x, 500, accuracy: 1e-8); XCTAssertEqual(center.y, 500, accuracy: 1e-8)
     }
+    func testInverseRectAndPreviewSizes() throws {
+        for orientation in 1...8 {
+            let large = try XCTUnwrap(ImageTransform(sensorSize: .init(width: 6000,height: 4000), viewSize: .init(width: 1200,height: 900), orientation: orientation))
+            let small = try XCTUnwrap(ImageTransform(sensorSize: .init(width: 6000,height: 4000), viewSize: .init(width: 600,height: 450), orientation: orientation))
+            let point = AFPoint(x: 0.21,y: 0.67)
+            let a = try XCTUnwrap(large.forward(point)), b = try XCTUnwrap(small.forward(point))
+            XCTAssertEqual(a.x/2,b.x,accuracy: 1e-8); XCTAssertEqual(a.y/2,b.y,accuracy: 1e-8)
+            let rect = AFRect(x: 0.1,y: 0.2,width: 0.3,height: 0.4)
+            let bounds = try XCTUnwrap(large.forwardBounds(rect))
+            let inverse = try XCTUnwrap(large.inverseBounds(bounds))
+            XCTAssertEqual(inverse.x,rect.x,accuracy: 1e-8); XCTAssertEqual(inverse.y,rect.y,accuracy: 1e-8)
+            XCTAssertEqual(inverse.width,rect.width,accuracy: 1e-8); XCTAssertEqual(inverse.height,rect.height,accuracy: 1e-8)
+        }
+    }
+
 }

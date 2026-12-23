@@ -62,6 +62,16 @@ public struct ImageTransform: Sendable {
         return AFRect(x: minX, y: minY, width: maxX-minX, height: maxY-minY)
     }
     public func inverseCorners(_ points: [AFPoint]) -> [AFPoint] { points.compactMap { inverse($0, clip: false) } }
+    /// Returns the bounding box in source coordinates. For exact recovery after
+    /// arbitrary rotation, use inverseCorners with the original quadrilateral.
+    public func inverseBounds(_ rect: AFRect) -> AFRect? {
+        let p = inverseCorners([AFPoint(x: rect.x,y: rect.y), AFPoint(x: rect.x+rect.width,y: rect.y), AFPoint(x: rect.x+rect.width,y: rect.y+rect.height), AFPoint(x: rect.x,y: rect.y+rect.height)])
+        guard p.count == 4, let minX = p.map(\.x).min(), let maxX = p.map(\.x).max(), let minY = p.map(\.y).min(), let maxY = p.map(\.y).max() else { return nil }
+        return AFRect(x: minX,y: minY,width: maxX-minX,height: maxY-minY)
+    }
+    public func panToCenter(_ point: AFPoint) -> AFPoint {
+        AFPoint(x: pan.x + viewSize.width/2-point.x, y: pan.y + viewSize.height/2-point.y)
+    }
     /// Zoom at which one sensor pixel covers one physical display pixel.
     public func zoomForActualPixels(backingScaleFactor: Double) -> Double? {
         guard backingScaleFactor.isFinite, backingScaleFactor > 0 else { return nil }
