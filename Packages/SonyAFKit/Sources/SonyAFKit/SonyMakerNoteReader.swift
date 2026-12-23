@@ -5,6 +5,9 @@ enum SonyMakerNoteReader {
         tag == 0x2010 || tag == 0x900b || tag == 0x9050 || (0x9400...0x94ff).contains(tag)
     }
     static func decode(_ entries: [UInt16: TIFFEntry], into result: inout SonyAFResult) {
+        for (tag, entry) in entries where !isSkipped(tag) {
+            if let values = try? entry.integers() { result.info.rawSonyTags[tag] = values }
+        }
         func raw(_ tag: UInt16, type: UInt16, count: Int) -> [UInt32]? {
             guard let e = entries[tag], e.type == type, e.count == UInt32(count), let v = try? e.integers(), v.count == count else { return nil }
             return v

@@ -29,6 +29,7 @@ public struct AFSource: Sendable {
 }
 public struct SonyAFInfo: Sendable {
     public var metadataSources: [String: AFSource] = [:]
+    public var rawSonyTags: [UInt16: [UInt32]] = [:]
     public var make: String?, model: String?, lens: String?, date: String?
     public var orientation: Int?
     public var focalLength: Double?, aperture: Double?, shutter: Double?, iso: Double?
