@@ -759,6 +759,9 @@ private struct LargePreview: View {
     @State private var af: SonyAFResult?
     @State private var imageAnalysis: FocusImageAnalysis?
     @State private var showFocus = true
+    @State private var fullImage: NSImage?
+    @State private var fullLoading = false
+    @State private var actualSize = false
     var body: some View {
         VStack {
             HStack { Text(item.url.lastPathComponent).lineLimit(1); Spacer(); if let onDevelop { Button("Develop", action: onDevelop) }; Button("Close") { dismiss() }.keyboardShortcut(.cancelAction) }
@@ -773,6 +776,9 @@ private struct LargePreview: View {
                     Button(showFocus ? "Hide focus overlay" : "Show focus overlay") { showFocus.toggle() }.keyboardShortcut("f", modifiers: [])
                     Text(af.info.isPossiblyDefaultCenter ? "Focus point uncertain" : (af.info.focusPoint == nil ? "AF data: partial" : "Focus location (unverified)"))
                     if let mode = af.info.focusMode { Text("Focus: \(mode.value.description)") }
+                    Button(actualSize ? "Fit" : "100%") { actualSize.toggle() }.keyboardShortcut("z", modifiers: []).disabled(fullImage == nil)
+                    if fullLoading { Text("Loading full resolution") }
+                    if actualSize { Text(zoomTargetLabel) }
                     Text("Eye AF: unknown")
                     if let imageAnalysis { Text("Detected by image analysis: \(imageAnalysis.relationship.rawValue)") }
                     Spacer()
@@ -785,12 +791,27 @@ private struct LargePreview: View {
                 }.font(.caption2)
             }
         }.padding().frame(minWidth: 700, minHeight: 500).background(Color(nsColor: .darkGray))
-        .task {
-            image = await Task.detached(priority: .userInitiated) { loadPreview(url: item.url, scope: item.scope, bookmark: item.bookmark, maxSize: 2400) }.value
-            loaded = true
-            let value = await Task.detached(priority: .utility) { loadAFPreview(item) }.value
+        .task(id: item.id) {
+            image = nil; fullImage = nil; af = nil; imageAnalysis = nil; loaded = false; actualSize = false
+            let preview = await Task.detached(priority: .userInitiated) { loadPreview(url: item.url, scope: item.scope, bookmark: item.bookmark, maxSize: 2400) }.value
+            guard !Task.isCancelled else { return }
+            image = preview; loaded = true
+            async let metadata = Task.detached(priority: .utility) { loadAFPreview(item) }.value
+            fullLoading = true
+            let full = await Task.detached(priority: .utility) { loadFullResolution(item) }.value
+            guard !Task.isCancelled else { return }
+            fullImage = full; fullLoading = false
+            if let full { image = full }
+            let value = await metadata
+            guard !Task.isCancelled else { return }
             af = value.0; imageAnalysis = value.1
         }
+    }
+    private var zoomTargetLabel: String {
+        if let p = af?.info.focusPoint, p.confidence != .low { return "Zoom: focus point" }
+        if !(imageAnalysis?.eyes.isEmpty ?? true) { return "Zoom: detected eye" }
+        if !(imageAnalysis?.faces.isEmpty ?? true) { return "Zoom: detected face" }
+        return "Zoom: image center"
     }
     @ViewBuilder private func focusPreview(_ image: NSImage) -> some View {
         GeometryReader { geometry in
@@ -798,25 +819,35 @@ private struct LargePreview: View {
             let orientation = af?.info.orientation ?? 1
             let swaps = (5...8).contains(orientation)
             let sensor = raw.count >= 2 ? AFSize(width: Double(raw[0]), height: Double(raw[1])) : AFSize(width: swaps ? image.size.height : image.size.width, height: swaps ? image.size.width : image.size.height)
-            if let transform = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation),
-               let facesTransform = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, coordinateSpace: .displayOriented) {
-                let rect = transform.viewImageRect
-                ZStack(alignment: .topLeading) {
-                    Image(nsImage: image).resizable().frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
-                    if showFocus, let af, let location = af.info.focusPoint, let point = transform.forward(location.value) {
-                        let bounds = af.info.focusFrame.flatMap { transform.forwardBounds($0.value) }
-                        Rectangle().stroke(Color.orange, style: StrokeStyle(lineWidth: 2, dash: location.confidence == .low ? [5, 4] : []))
-                            .frame(width: max(18, bounds?.width ?? 18), height: max(18, bounds?.height ?? 18))
-                            .position(x: point.x, y: point.y)
-                    }
-                    if showFocus, let imageAnalysis {
-                        ForEach(Array(imageAnalysis.faces.enumerated()), id: \.offset) { _, face in
-                            if let box = facesTransform.forwardBounds(face) {
-                                Rectangle().stroke(Color.yellow, lineWidth: 1).frame(width: box.width, height: box.height)
-                                    .position(x: box.x+box.width/2, y: box.y+box.height/2)
+            if let fit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation),
+               let displayFit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, coordinateSpace: .displayOriented) {
+                let target: AFPoint = {
+                    if let point = af?.info.focusPoint, point.confidence != .low, let p = fit.forward(point.value) { return p }
+                    if let eye = imageAnalysis?.eyes.first { return displayFit.forward(AFPoint(x: eye.rect.x+eye.rect.width/2, y: eye.rect.y+eye.rect.height/2)) ?? AFPoint(x: geometry.size.width/2, y: geometry.size.height/2) }
+                    if let face = imageAnalysis?.faces.first { return displayFit.forward(AFPoint(x: face.x+face.width/2, y: face.y+face.height/2)) ?? AFPoint(x: geometry.size.width/2, y: geometry.size.height/2) }
+                    return AFPoint(x: geometry.size.width/2, y: geometry.size.height/2)
+                }()
+                let backing = NSApp.keyWindow?.backingScaleFactor ?? 1
+                let zoom = actualSize && fullImage != nil ? image.size.width / (fit.viewImageRect.width * backing) : 1
+                let pan = actualSize ? AFPoint(x: (geometry.size.width/2-target.x)*zoom, y: (geometry.size.height/2-target.y)*zoom) : AFPoint(x: 0,y: 0)
+                if let transform = ImageTransform(sensorSize: sensor, viewSize: fit.viewSize, orientation: orientation, zoom: zoom, pan: pan),
+                   let facesTransform = ImageTransform(sensorSize: sensor, viewSize: fit.viewSize, orientation: orientation, coordinateSpace: .displayOriented, zoom: zoom, pan: pan) {
+                    let rect = transform.viewImageRect
+                    ZStack(alignment: .topLeading) {
+                        Image(nsImage: image).resizable().frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+                        if showFocus, let af, let location = af.info.focusPoint, let point = transform.forward(location.value) {
+                            let bounds = af.info.focusFrame.flatMap { transform.forwardBounds($0.value) }
+                            Rectangle().stroke(Color.orange, style: StrokeStyle(lineWidth: 2, dash: location.confidence == .low ? [5, 4] : []))
+                                .frame(width: max(18, bounds?.width ?? 18), height: max(18, bounds?.height ?? 18)).position(x: point.x, y: point.y)
+                        }
+                        if showFocus, let imageAnalysis {
+                            ForEach(Array(imageAnalysis.faces.enumerated()), id: \.offset) { _, face in
+                                if let box = facesTransform.forwardBounds(face) {
+                                    Rectangle().stroke(Color.yellow, lineWidth: 1).frame(width: box.width, height: box.height).position(x: box.x+box.width/2, y: box.y+box.height/2)
+                                }
                             }
                         }
-                    }
+                    }.frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading).clipped()
                 }
             }
         }
@@ -835,6 +866,28 @@ private func loadAFPreview(_ item: PreviewItem) -> (SonyAFResult, FocusImageAnal
     let af = SonyAFReader.read(url: url)
     let analysis = try? FocusAnalyzer.analyze(url: url, focusPoint: af.info.focusPoint?.value, orientation: af.info.orientation ?? 1)
     return (af, analysis)
+}
+
+private let fullResolutionCache: NSCache<NSURL, NSImage> = {
+    let cache = NSCache<NSURL, NSImage>(); cache.totalCostLimit = 256 * 1024 * 1024; cache.countLimit = 2; return cache
+}()
+private func loadFullResolution(_ item: PreviewItem) -> NSImage? {
+    var stale = false
+    let resolved = item.bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) }
+    let url = resolved ?? item.url, scope = resolved ?? item.scope
+    let access = scope?.startAccessingSecurityScopedResource() ?? false
+    defer { if access { scope?.stopAccessingSecurityScopedResource() } }
+    if let cached = fullResolutionCache.object(forKey: url as NSURL) { return cached }
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+          let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+          let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+          width > 0, height > 0, width <= Int.max/height, width*height <= 100_000_000,
+          let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: max(width,height), kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+          cg.width*cg.height == width*height else { return nil }
+    let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    if width*height <= 64_000_000 { fullResolutionCache.setObject(image, forKey: url as NSURL, cost: width*height*4) }
+    return image
 }
 
 private func loadPreview(url: URL, scope: URL?, bookmark: Data?, maxSize: Int) -> NSImage? {
