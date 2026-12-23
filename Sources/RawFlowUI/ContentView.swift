@@ -768,6 +768,7 @@ private struct LargePreview: View {
     @State private var imageAnalysis: FocusImageAnalysis?
     @State private var showFocus = true
     @State private var fullImage: NSImage?
+    @State private var sourceGeometry: PreviewSourceGeometry?
     @State private var fullLoading = false
     @State private var actualSize = false
     @State private var adjustment = PreviewAdjustment()
@@ -825,13 +826,15 @@ private struct LargePreview: View {
             }
         }.padding().frame(minWidth: 700, minHeight: 500).background(Color(nsColor: .darkGray))
         .task(id: item.id) {
-            image = nil; fullImage = nil; af = nil; imageAnalysis = nil; focusDiagnostics = nil; dismissedFocusReview = false; loaded = false; actualSize = false
-            let preview = await Task.detached(priority: .userInitiated) { loadPreview(url: item.url, scope: item.scope, bookmark: item.bookmark, maxSize: 2400) }.value
+            image = nil; fullImage = nil; sourceGeometry = nil; af = nil; imageAnalysis = nil; focusDiagnostics = nil; dismissedFocusReview = false; loaded = false; actualSize = false
+            async let dimensions = cancellablePreviewWork { loadSourceGeometry(item) }
+            let preview = await cancellablePreviewWork { loadPreview(url: item.url, scope: item.scope, bookmark: item.bookmark, maxSize: 2400) }
+            let geometry = await dimensions
             guard !Task.isCancelled else { return }
-            image = preview; loaded = true
-            async let metadata = Task.detached(priority: .utility) { loadAFPreview(item) }.value
+            sourceGeometry = geometry; image = preview; loaded = true
+            async let metadata = cancellablePreviewWork { loadAFPreview(item) }
             fullLoading = true
-            let full = await Task.detached(priority: .utility) { loadFullResolution(item) }.value
+            let full = await cancellablePreviewWork { loadFullResolution(item) }
             guard !Task.isCancelled else { return }
             fullImage = full; fullLoading = false
             if let full { image = full }
@@ -839,7 +842,7 @@ private struct LargePreview: View {
             guard !Task.isCancelled else { return }
             af = value.0; imageAnalysis = value.1
             if let full {
-                let diagnostics = await Task.detached(priority: .utility) { analyzeFullResolutionFocus(full, af: value.0, analysis: value.1) }.value
+                let diagnostics = await cancellablePreviewWork { analyzeFullResolutionFocus(full, af: value.0, analysis: value.1) }
                 guard !Task.isCancelled else { return }
                 focusDiagnostics = diagnostics
             }
@@ -847,21 +850,20 @@ private struct LargePreview: View {
     }
     private var focusOutsideCrop: Bool {
         guard let af, let point = af.info.focusPoint, point.rawValues.count >= 2,
-              let t = ImageTransform(sensorSize: AFSize(width: Double(point.rawValues[0]), height: Double(point.rawValues[1])), viewSize: AFSize(width: 100, height: 100), orientation: af.info.orientation ?? 1, rotationRadians: adjustment.angle, crop: adjustment.crop) else { return false }
+              let t = ImageTransform(sensorSize: sourceGeometry?.sensorSize ?? AFSize(width: Double(point.rawValues[0]), height: Double(point.rawValues[1])), viewSize: AFSize(width: 100, height: 100), orientation: af.info.orientation ?? sourceGeometry?.orientation ?? 1, rotationRadians: adjustment.angle, crop: adjustment.crop) else { return false }
         return t.forward(point.value) == nil
     }
     private var zoomTargetLabel: String {
-        if let p = af?.info.focusPoint, p.confidence != .low { return "Zoom: focus point" }
+        if let p = af?.info.focusPoint, p.confidence != .low, !focusOutsideCrop { return "Zoom: focus point" }
         if !(imageAnalysis?.eyes.isEmpty ?? true) { return "Zoom: detected eye" }
         if !(imageAnalysis?.faces.isEmpty ?? true) { return "Zoom: detected face" }
         return "Zoom: image center"
     }
     @ViewBuilder private func focusPreview(_ image: NSImage) -> some View {
         GeometryReader { geometry in
-            let raw = af?.info.focusPoint?.rawValues ?? []
-            let orientation = af?.info.orientation ?? 1
+            let orientation = af?.info.orientation ?? sourceGeometry?.orientation ?? 1
             let swaps = (5...8).contains(orientation)
-            let sensor = raw.count >= 2 ? AFSize(width: Double(raw[0]), height: Double(raw[1])) : AFSize(width: swaps ? image.size.height : image.size.width, height: swaps ? image.size.width : image.size.height)
+            let sensor = sourceGeometry?.sensorSize ?? AFSize(width: swaps ? image.size.height : image.size.width, height: swaps ? image.size.width : image.size.height)
             if let fit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, rotationRadians: adjustment.angle, crop: adjustment.crop),
                let displayFit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, coordinateSpace: .displayOriented, rotationRadians: adjustment.angle, crop: adjustment.crop) {
                 let target: AFPoint = {
@@ -950,10 +952,34 @@ private func analyzeFullResolutionFocus(_ image: NSImage, af: SonyAFResult, anal
     return FocusDiagnostics(selection: selection, sharpness: primary, decision: decision)
 }
 
+private func cancellablePreviewWork<T>(_ work: @escaping @Sendable () -> T) async -> T {
+    let worker = Task.detached(priority: .utility, operation: work)
+    return await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+}
+private struct PreviewSourceGeometry: Sendable {
+    let sensorSize: AFSize
+    let orientation: Int
+}
+private func loadSourceGeometry(_ item: PreviewItem) -> PreviewSourceGeometry? {
+    guard !Task.isCancelled else { return nil }
+    var stale = false
+    let resolved = item.bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) }
+    let url = resolved ?? item.url, scope = resolved ?? item.scope
+    let access = scope?.startAccessingSecurityScopedResource() ?? false
+    defer { if access { scope?.stopAccessingSecurityScopedResource() } }
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+          let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let w = (p[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+          let h = (p[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue, w > 0, h > 0 else { return nil }
+    let orientation = (p[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+    return PreviewSourceGeometry(sensorSize: AFSize(width: w, height: h), orientation: (1...8).contains(orientation) ? orientation : 1)
+}
+
 private let fullResolutionCache: NSCache<NSURL, NSImage> = {
     let cache = NSCache<NSURL, NSImage>(); cache.totalCostLimit = 256 * 1024 * 1024; cache.countLimit = 2; return cache
 }()
 private func loadFullResolution(_ item: PreviewItem) -> NSImage? {
+    guard !Task.isCancelled else { return nil }
     var stale = false
     let resolved = item.bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) }
     let url = resolved ?? item.url, scope = resolved ?? item.scope
@@ -967,6 +993,7 @@ private func loadFullResolution(_ item: PreviewItem) -> NSImage? {
           width > 0, height > 0, width <= Int.max/height, width*height <= 100_000_000,
           let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: max(width,height), kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
           cg.width*cg.height == width*height else { return nil }
+    guard !Task.isCancelled else { return nil }
     let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     if width*height <= 64_000_000 { fullResolutionCache.setObject(image, forKey: url as NSURL, cost: width*height*4) }
     return image
