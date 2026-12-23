@@ -1375,6 +1375,9 @@ private struct DevelopView: View {
     @State private var subjectMaskBrushIncludes = true
     @State private var subjectMaskBrushDiameter = 0.08
     @State private var eyeBrushMode = false
+    @State private var toneAnalysis: ToneAnalysis?
+    @State private var selectedToneWarning: ToneWarningKind?
+    @State private var toneAnalysisGeneration = UUID()
     @State private var developViewport: ViewportState?
     @State private var developZoomTool = false
     @State private var developBackingScale = 1.0
@@ -1467,6 +1470,7 @@ private struct DevelopView: View {
                 Divider()
                 ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    toneDiagnosticsSection
                     Text("Review").font(.headline)
                     Button { exportPhoto() } label: { Label("Export This Photo…", systemImage: "square.and.arrow.up") }
                         .disabled(!initialized || exportingPhoto)
@@ -1719,6 +1723,7 @@ private struct DevelopView: View {
         }
         .onDisappear { renderer.stop() }
         .onChange(of: renderer.error) { _, value in if let value { DebugLog.lastError = "Render: " + value } }
+        .onChange(of: renderer.isRendering) { _, rendering in if !rendering { updateToneDiagnostics() } }
         .onChange(of: saveError) { _, value in if let value { DebugLog.lastError = "Develop: " + value } }
         .alert("Develop error", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
             Button("OK") { saveError = nil }
@@ -1946,6 +1951,45 @@ private struct DevelopView: View {
             guard var adjustment = recipe.subjectMask else { return }
             adjustment[keyPath: keyPath] = value; recipe.subjectMask = adjustment
         }), range: range, defaultValue: defaultValue)
+    }
+
+    @ViewBuilder private var toneDiagnosticsSection: some View {
+        if let toneAnalysis {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Tone diagnostics").font(.headline)
+                ToneHistogramView(analysis: toneAnalysis)
+                if toneAnalysis.warnings.isEmpty { Text("No tone warnings").font(.caption).foregroundStyle(.secondary) }
+                ForEach(toneAnalysis.warnings, id: \.self) { warning in
+                    Button(warning.title) { selectedToneWarning = selectedToneWarning == warning ? nil : warning }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+                if let selectedToneWarning { toneWarningControl(selectedToneWarning) }
+                Text("These are correction hints; they never affect culling.").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+    @ViewBuilder private func toneWarningControl(_ warning: ToneWarningKind) -> some View {
+        switch warning {
+        case .liftedBlacks: control("Blacks", value: $recipe.blacks, range: -1...1, defaultValue: 0)
+        case .highlightCast:
+            control("Blue white balance", value: $recipe.whiteBalanceBlue, range: 0.75...1.25, defaultValue: 1)
+            control("Warmth", value: $recipe.temperature, range: -1200...1200, defaultValue: 0)
+        case .shadowCast: control("Blue black point", value: $recipe.blackPointBlue, range: -0.08...0.08, defaultValue: 0)
+        case .lowContrast: control("Contrast", value: $recipe.contrast, range: 0.7...1.5, defaultValue: 1)
+        case .clippedHighlights: control("Highlight recovery", value: Binding(get: { recipe.highlights }, set: { recipe.highlights = $0 }), range: 0...1, defaultValue: 0)
+        }
+    }
+    private func updateToneDiagnostics() {
+        guard let image = renderer.image, renderer.displayedID == asset.id, renderer.displayedOriginal == showOriginal else { return }
+        var rect = NSRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
+        let requestID = asset.id, generation = UUID()
+        toneAnalysisGeneration = generation
+        Task {
+            let analysis = await Task.detached(priority: .utility) { ToneDiagnostics.analyze(cgImage) }.value
+            guard asset.id == requestID, toneAnalysisGeneration == generation else { return }
+            toneAnalysis = analysis
+        }
     }
 
     private func applyLook(_ look: String) {

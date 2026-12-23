@@ -74,6 +74,31 @@ final class ColorRecipeTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(HazeCastAnalyzer.estimate(width: 32, height: 32, rgba: fog)).skipped)
     }
 
+    func testSubjectMaskBrushAddsAndErasesPixels() {
+        let initial = SubjectMaskAdjustment(width: 16, height: 16, mask: Data(repeating: 0, count: 256))
+        let painted = SubjectMaskBrush.apply(initial, points: [MaskPoint(x: 0.5, y: 0.5)], diameter: 0.5, include: true)
+        XCTAssertEqual(painted.mask[8 * 16 + 8], 255)
+        let erased = SubjectMaskBrush.apply(painted, points: [MaskPoint(x: 0.5, y: 0.5)], diameter: 0.5, include: false)
+        XCTAssertEqual(erased.mask[8 * 16 + 8], 0)
+        XCTAssertEqual(erased.mask[0], 0)
+    }
+
+    func testToneDiagnosticsReportExpectedInformationalWarnings() throws {
+        var rgba = [UInt8](repeating: 255, count: 64 * 64 * 4)
+        for y in 0..<64 { for x in 0..<64 {
+            let i = (y * 64 + x) * 4
+            let color: (UInt8, UInt8, UInt8) = y < 32 ? (60, 50, 90) : (230, 225, 250)
+            rgba[i] = color.0; rgba[i+1] = color.1; rgba[i+2] = color.2
+        } }
+        for i in 0..<80 { let p = i * 4; rgba[p] = 255; rgba[p+1] = 255; rgba[p+2] = 255 }
+        let analysis = try XCTUnwrap(ToneDiagnostics.analyze(width: 64, height: 64, rgba: rgba))
+        XCTAssertTrue(analysis.warnings.contains(.liftedBlacks))
+        XCTAssertTrue(analysis.warnings.contains(.highlightCast))
+        XCTAssertTrue(analysis.warnings.contains(.shadowCast))
+        XCTAssertTrue(analysis.warnings.contains(.clippedHighlights))
+        XCTAssertEqual(analysis.histogram.reduce(0, +), 64 * 64)
+    }
+
     func testNewColorRecipeRoundTrips() throws {
         var recipe = EditRecipe()
         recipe.whites = 0.4
