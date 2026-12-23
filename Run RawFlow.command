@@ -10,26 +10,50 @@ if [[ -n "$mode" && "$mode" != "--build-only" ]]; then
     printf 'Usage: %s [--build-only]\n' "$0" >&2
     exit 2
 fi
-if [[ "$mode" != "--build-only" ]]; then
-    if pids="$(/usr/bin/pgrep -x RawFlow 2>/dev/null)"; then
-        printf 'Closing the existing RawFlow process(es): %s\n' "$(echo "$pids" | tr '\n' ' ')"
-        if ! /usr/bin/pkill -TERM -x RawFlow; then
-            printf 'Could not close the existing RawFlow process. Open Activity Monitor, search for RawFlow, and quit it.\n' >&2
-            exit 1
-        fi
-        for _ in {1..30}; do
-            if ! /usr/bin/pgrep -x RawFlow >/dev/null 2>&1; then break; fi
-            sleep 0.1
-        done
-        if /usr/bin/pgrep -x RawFlow >/dev/null 2>&1; then
-            printf 'RawFlow is still shutting down. If it has unsaved edits, save them; otherwise force quit it in Activity Monitor and retry.\n' >&2
-            printf 'Remaining process IDs: %s\n' "$(/usr/bin/pgrep -x RawFlow | tr '\n' ' ')" >&2
-            exit 1
-        fi
+# pgrep may continue reporting a zombie. It has exited and cannot be killed;
+# ignore it rather than treating it as a second running application.
+live_rawflow_pids() {
+    local ids status pid state
+    if ids="$(/usr/bin/pgrep -x RawFlow 2>/dev/null)"; then :
     else
         status=$?
-        if [[ "$status" -ne 1 ]]; then
-            printf 'Could not inspect running processes (pgrep exit %s). Open Activity Monitor and quit RawFlow, then retry.\n' "$status" >&2
+        [[ "$status" -eq 1 ]] && return 0
+        return "$status"
+    fi
+    for pid in $ids; do
+        if state="$(/bin/ps -o stat= -p "$pid" 2>/dev/null)"; then
+            state="$(printf '%s' "$state" | tr -d '[:space:]')"
+            [[ -z "$state" || "$state" == Z* ]] && continue
+            printf '%s\n' "$pid"
+        elif kill -0 "$pid" 2>/dev/null; then
+            return 3
+        fi
+    done
+}
+if [[ "$mode" != "--build-only" ]]; then
+    if ! pids="$(live_rawflow_pids)"; then
+        printf 'Could not inspect running RawFlow processes. Try the launcher from your own Terminal.\n' >&2
+        exit 1
+    fi
+    if [[ -n "$pids" ]]; then
+        printf 'Closing the existing RawFlow process(es): %s\n' "$(echo "$pids" | tr '\n' ' ')"
+        for pid in $pids; do kill -TERM "$pid" 2>/dev/null || true; done
+        for _ in {1..30}; do
+            pids="$(live_rawflow_pids)" || { printf 'Cannot inspect RawFlow processes.\n' >&2; exit 1; }
+            [[ -z "$pids" ]] && break
+            sleep 0.1
+        done
+        if [[ -n "$pids" ]]; then
+            printf 'RawFlow did not exit; force-closing process(es): %s\n' "$(echo "$pids" | tr '\n' ' ')"
+            for pid in $pids; do kill -KILL "$pid" 2>/dev/null || true; done
+            for _ in {1..20}; do
+                pids="$(live_rawflow_pids)" || { printf 'Cannot inspect RawFlow processes.\n' >&2; exit 1; }
+                [[ -z "$pids" ]] && break
+                sleep 0.1
+            done
+        fi
+        if [[ -n "$pids" ]]; then
+            printf 'Could not close RawFlow. Remaining process IDs: %s\n' "$(echo "$pids" | tr '\n' ' ')" >&2
             exit 1
         fi
     fi
