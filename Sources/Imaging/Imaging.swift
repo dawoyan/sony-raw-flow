@@ -29,9 +29,9 @@ public enum PhotoRenderer {
 
     /// `maximumDimension` limits the long edge after cropping.
     public static func render(url: URL, recipe: EditRecipe, maximumDimension: CGFloat = 1600) throws -> CGImage {
-        if recipe.isUnedited {
+        if isUnedited(recipe) {
             if url.pathExtension.lowercased() == "arw" {
-                return try renderPlainRAW(url: url, maximumDimension: maximumDimension, decoderVersion: recipe.rawDecoderVersion)
+                return try renderPlainRAW(url: url, maximumDimension: maximumDimension)
             }
             if let original = renderOriginalRaster(url: url, maximumDimension: maximumDimension) { return original }
         }
@@ -40,9 +40,8 @@ public enum PhotoRenderer {
 
     /// Plain system RAW rendering, with all per-file CIRAWFilter defaults intact.
     /// The only explicit conversion is the final conversion to the app output profile.
-    public static func renderPlainRAW(url: URL, maximumDimension: CGFloat = .greatestFiniteMagnitude, decoderVersion: String? = nil) throws -> CGImage {
+    public static func renderPlainRAW(url: URL, maximumDimension: CGFloat = .greatestFiniteMagnitude) throws -> CGImage {
         guard url.pathExtension.lowercased() == "arw", let raw = CIRAWFilter(imageURL: url) else { throw RenderError.cannotDecode }
-        applyDecoderVersion(decoderVersion, to: raw)
         let output = try rawOutput(raw)
         let extent = output.extent.integral
         guard !extent.isEmpty else { throw RenderError.cannotDecode }
@@ -51,6 +50,18 @@ public enum PhotoRenderer {
         guard let image = context.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: outputColorSpace)
                 ?? softwareContext.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: outputColorSpace) else { throw RenderError.cannotRender }
         return image
+    }
+
+    private static func isUnedited(_ recipe: EditRecipe) -> Bool {
+        recipe.exposure == 0 && recipe.contrast == 1 && recipe.saturation == 1 && recipe.whites == 0 && recipe.blacks == 0 && recipe.midtones == 0 &&
+        recipe.blackPointRed == 0 && recipe.blackPointGreen == 0 && recipe.blackPointBlue == 0 &&
+        recipe.whiteBalanceRed == 1 && recipe.whiteBalanceGreen == 1 && recipe.whiteBalanceBlue == 1 && recipe.dehaze == 0 &&
+        recipe.hueSaturation.allSatisfy { $0 == 0 } && recipe.toneCurve.isEmpty && recipe.subjectMask == nil &&
+        recipe.highlights == 0 && recipe.shadows == 0 && recipe.temperature == 0 && recipe.tint == 0 && recipe.vibrance == 0 &&
+        recipe.sharpening == 0 && recipe.noiseReduction == 0 && recipe.fringeReduction == 0 && recipe.lensCorrection &&
+        recipe.faceSmoothing == 0 && recipe.faceRegions.isEmpty && recipe.eyeRegions.isEmpty && recipe.faceBrightness == 0 &&
+        recipe.eyeClarity == 0 && recipe.eyeLight == 0 && recipe.cornerExposure == 0 && recipe.localExposure == 0 &&
+        recipe.lightingMask == nil && recipe.retouchStrokes.isEmpty && recipe.crop == nil && recipe.straighten == 0
     }
 
     private static func renderOriginalRaster(url: URL, maximumDimension: CGFloat) -> CGImage? {
@@ -68,19 +79,6 @@ public enum PhotoRenderer {
         ] as CFDictionary)
     }
 
-    private static func applyDecoderVersion(_ version: String?, to raw: CIRAWFilter) {
-        guard let version else { return }
-        let selected: CIRAWDecoderVersion?
-        switch version {
-        case "7": selected = .version7
-        case "8": selected = .version8
-        case "9":
-            if #available(macOS 27, *) { selected = .version9 } else { selected = nil }
-        default: selected = nil
-        }
-        if let selected, raw.supportedDecoderVersions.contains(selected) { raw.decoderVersion = selected }
-    }
-
     private static func rawOutput(_ raw: CIRAWFilter) throws -> CIImage {
         guard let output = raw.outputImage else { throw RenderError.cannotDecode }
         return output
@@ -91,7 +89,6 @@ public enum PhotoRenderer {
         // RAW exposure works best before the tone curve; the rest is applied as plain gain.
         var appliedExposure = 0.0
         if url.pathExtension.lowercased() == "arw", let raw = CIRAWFilter(imageURL: url) {
-            applyDecoderVersion(recipe.rawDecoderVersion, to: raw)
             if !recipe.lensCorrection && raw.isLensCorrectionSupported { raw.isLensCorrectionEnabled = false }
             appliedExposure = max(-5, min(5, recipe.exposure))
             raw.exposure = Float(appliedExposure)
