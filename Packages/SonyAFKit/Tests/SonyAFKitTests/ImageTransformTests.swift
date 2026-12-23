@@ -74,4 +74,13 @@ final class ImageTransformTests: XCTestCase {
         }
     }
 
+    func testOlderPhotoResultsCannotReplaceNewerRequest() {
+        var generation = LoadGeneration()
+        let first = generation.begin()
+        XCTAssertTrue(generation.isCurrent(first))
+        let second = generation.begin()
+        XCTAssertFalse(generation.isCurrent(first))
+        XCTAssertTrue(generation.isCurrent(second))
+    }
+
 }

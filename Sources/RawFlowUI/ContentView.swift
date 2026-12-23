@@ -776,6 +776,7 @@ private struct LargePreview: View {
     @State private var adjustmentHistory: [PreviewAdjustment] = []
     @State private var focusDiagnostics: FocusDiagnostics?
     @State private var dismissedFocusReview = false
+    @State private var loadGeneration = LoadGeneration()
     var body: some View {
         VStack {
             HStack { Text(item.url.lastPathComponent).lineLimit(1); Spacer(); if let onDevelop { Button("Develop", action: onDevelop) }; Button("Close") { dismiss() }.keyboardShortcut(.cancelAction) }
@@ -834,24 +835,25 @@ private struct LargePreview: View {
             }
         }.padding().frame(minWidth: 700, minHeight: 500).background(Color(nsColor: .darkGray))
         .task(id: item.id) {
+            let token = loadGeneration.begin()
             image = nil; fullImage = nil; sourceGeometry = nil; af = nil; imageAnalysis = nil; focusDiagnostics = nil; dismissedFocusReview = false; loaded = false; actualSize = false
             async let dimensions = cancellablePreviewWork { loadSourceGeometry(item) }
             let preview = await cancellablePreviewWork { loadPreview(url: item.url, scope: item.scope, bookmark: item.bookmark, maxSize: 2400, embeddedOnly: true) }
             let geometry = await dimensions
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, loadGeneration.isCurrent(token) else { return }
             sourceGeometry = geometry; image = preview; loaded = true
             async let metadata = cancellablePreviewWork { loadAFPreview(item) }
             fullLoading = true
             let full = await cancellablePreviewWork { loadFullResolution(item) }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, loadGeneration.isCurrent(token) else { return }
             fullImage = full; fullLoading = false
             if let full { image = full }
             let value = await metadata
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, loadGeneration.isCurrent(token) else { return }
             af = value.0; imageAnalysis = value.1
             if let full {
                 let diagnostics = await cancellablePreviewWork { analyzeFullResolutionFocus(full, af: value.0, analysis: value.1) }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, loadGeneration.isCurrent(token) else { return }
                 focusDiagnostics = diagnostics
             }
         }
