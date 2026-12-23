@@ -122,6 +122,23 @@ final class ImportTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: raw.path))
     }
 
+    func testImportHistoryRecognizesContentAcrossNamesAndDestinations() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let first = folder.appendingPathComponent("first.arw"), second = folder.appendingPathComponent("renamed.arw")
+        try Data("same photo".utf8).write(to: first); try Data("same photo".utf8).write(to: second)
+        let hash = try MediaImporter.contentFingerprint(first)
+        XCTAssertEqual(hash, try MediaImporter.contentFingerprint(second))
+        let store = ImportHistoryStore(url: folder.appendingPathComponent("state/history.json"))
+        try store.record(fingerprint: hash, location: folder.appendingPathComponent("one/RAW/first.arw"))
+        try store.record(fingerprint: hash, location: folder.appendingPathComponent("two/RAW/renamed.arw"))
+        let records = try store.load()
+        XCTAssertEqual(records.count, 1); XCTAssertEqual(records[0].locations.count, 2)
+        try Data("other photo".utf8).write(to: second)
+        XCTAssertNotEqual(hash, try MediaImporter.contentFingerprint(second))
+    }
+
     func testScanAndVerifiedCopyPreserveOriginalAndAvoidOverwrite() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let source = root.appendingPathComponent("source")

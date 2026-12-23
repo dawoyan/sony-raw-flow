@@ -10,15 +10,18 @@ public struct ImportCandidate: Identifiable, Sendable {
     public let size: Int64
     public let captureDate: Date?
     public let identity: String
+    /// SHA-256 of file contents, or nil if the source could not be read.
+    public let fingerprint: String?
 }
 
 public enum ImportError: LocalizedError {
-    case enumerationFailed, verificationFailed, alreadyExists
+    case enumerationFailed, verificationFailed, alreadyExists, sourceChanged
     public var errorDescription: String? {
         switch self {
         case .enumerationFailed: return "The selected folder could not be read."
         case .verificationFailed: return "The copied file failed checksum verification."
         case .alreadyExists: return "A file with this name already exists at the destination."
+        case .sourceChanged: return "A source file changed after scanning. Scan the folder again before importing."
         }
     }
 }
@@ -44,10 +47,24 @@ public enum MediaImporter {
             let size = Int64(values.fileSize ?? 0)
             let date = captureDate(url) ?? values.contentModificationDate
             let identity = "\(url.lastPathComponent.lowercased())|\(size)|\(date?.timeIntervalSince1970 ?? 0)"
-            result.append(ImportCandidate(url: url, kind: kind, size: size, captureDate: date, identity: identity))
+            let fingerprint = try? contentFingerprint(url)
+            result.append(ImportCandidate(url: url, kind: kind, size: size, captureDate: date, identity: identity, fingerprint: fingerprint))
         }
         if let scanError { throw scanError }
         return result.sorted { $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending }
+    }
+
+    public static func contentFingerprint(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while true {
+            try Task.checkCancellation()
+            let data = try handle.read(upToCount: 1024 * 1024) ?? Data()
+            if data.isEmpty { break }
+            hash.update(data: data)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static func captureDate(_ url: URL) -> Date? {

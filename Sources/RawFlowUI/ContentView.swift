@@ -73,6 +73,9 @@ public struct ContentView: View {
     @Environment(\.modelContext) private var context
     @Query(sort: \CatalogAsset.importedAt, order: .reverse) private var assets: [CatalogAsset]
     @State private var candidates: [ImportCandidate] = []
+    @State private var importHistory: [ImportHistoryRecord] = []
+    @State private var todayOnly = false
+    @State private var onlyNew = true
     @State private var selected: Set<URL> = []
     @State private var source: URL?
     @State private var destination: URL?
@@ -340,7 +343,7 @@ public struct ContentView: View {
                 }
                 let access = url.startAccessingSecurityScopedResource()
                 do {
-                    try await recycle(url)
+                    try await recycleRawFile(url)
                     if access { url.stopAccessingSecurityScopedResource() }
                     context.delete(item)
                     do { try context.save() }
@@ -358,16 +361,6 @@ public struct ContentView: View {
             selectedAssetID = nil
             exportStatus = "Moved \(moved) RAW files to Trash."
             if !errors.isEmpty { errorMessage = errors.joined(separator: "\n") }
-        }
-    }
-
-    private func recycle(_ url: URL) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            NSWorkspace.shared.recycle([url]) { results, error in
-                if let error { continuation.resume(throwing: error) }
-                else if results[url] != nil { continuation.resume() }
-                else { continuation.resume(throwing: CocoaError(.fileWriteUnknown)) }
-            }
         }
     }
 
@@ -543,16 +536,44 @@ public struct ContentView: View {
         catch { context.rollback(); errorMessage = "Could not save library changes: \(error.localizedDescription)" }
     }
 
+    private func importedLocation(_ item: ImportCandidate) -> String? {
+        if let hash = item.fingerprint {
+            if let record = importHistory.first(where: { $0.fingerprint == hash }) { return record.locations.first }
+            // A matching legacy signature is only a cautious fallback when the old
+            // original could not be hashed; never hide two different hashed files.
+            if let legacy = assets.first(where: { $0.importIdentity == item.identity }),
+               !importHistory.contains(where: { $0.locations.contains(legacy.sourceURL.standardizedFileURL.path) }) { return legacy.sourceURL.path }
+            return nil
+        }
+        return assets.first(where: { $0.importIdentity == item.identity })?.sourceURL.path
+    }
+    private var filteredCandidates: [ImportCandidate] {
+        candidates.filter { item in
+            (!todayOnly || item.captureDate.map { Calendar.current.isDateInToday($0) } == true) && (!onlyNew || importedLocation(item) == nil)
+        }
+    }
+    private func selectFilteredCandidates() {
+        selected = Set(filteredCandidates.filter { $0.fingerprint != nil }.map(\.url))
+    }
     private var importView: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(source?.lastPathComponent ?? "Import").font(.title2)
                 Spacer()
                 Text("\(selected.count) selected for import · \(assets.filter { $0.processed == true }.count) processed in library").foregroundStyle(.secondary)
-                Button("Select all") { selected = Set(candidates.map(\.url)) }.disabled(busy)
+                Button("Select visible") { selected = Set(filteredCandidates.map(\.url)) }.disabled(busy)
                 Button("Select none") { selected.removeAll() }.disabled(busy)
+                Button("Move selected RAWs to Trash…") { trashSelectedImportRAWs() }
+                    .disabled(busy || !candidates.contains { selected.contains($0.url) && $0.kind == .raw })
                 Button("Library") { showImporter = false }.disabled(busy)
             }
+            HStack {
+                Toggle("Today's photos", isOn: $todayOnly).disabled(busy)
+                Toggle("Only new photos", isOn: $onlyNew).disabled(busy)
+                Spacer()
+            }
+            .onChange(of: todayOnly) { _, _ in selectFilteredCandidates() }
+            .onChange(of: onlyNew) { _, _ in selectFilteredCandidates() }
             HStack {
                 Toggle("Copy files", isOn: $copyFiles).disabled(busy)
                 if copyFiles {
@@ -563,11 +584,12 @@ public struct ContentView: View {
                 Button("Import \(selected.count) selected") { startImport() }
                     .disabled(busy || selected.isEmpty || (copyFiles && destination == nil))
             }
+            if todayOnly { Text("Uses capture date; files without it use their modification date.").font(.caption).foregroundStyle(.secondary) }
             if copyFiles { Text("RAW files go in RAW; other files go in Other Originals inside the chosen folder.").font(.caption).foregroundStyle(.secondary) }
             HStack { if busy { ProgressView().controlSize(.small) }; Text(status).foregroundStyle(.secondary) }
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 12)], spacing: 12) {
-                    ForEach(candidates.sorted { left, right in
+                    ForEach(filteredCandidates.sorted { left, right in
                         switch (left.captureDate, right.captureDate) {
                         case let (a?, b?) where a != b: return a < b
                         case (nil, _?): return false
@@ -576,11 +598,14 @@ public struct ContentView: View {
                         }
                     }) { item in
                         let existing = assets.first { $0.importIdentity == item.identity }
+                        let location = importedLocation(item)
                         VStack(alignment: .leading) {
                             HStack {
                                 if existing?.processed == true { Label("Processed", systemImage: "sparkles").foregroundStyle(.mint) }
-                                if existing != nil { Text("Imported").foregroundStyle(.secondary) }
+                                if let location { Text("Imported").foregroundStyle(.secondary).help("Previously stored at: \(location)") }
+                                if item.fingerprint == nil { Text("Could not verify").foregroundStyle(.orange) }
                             }.font(.caption)
+                            if let location { Text(location).font(.caption2).foregroundStyle(.secondary).lineLimit(2).help(location) }
                             Thumbnail(url: item.url, source: source, bookmark: nil)
                                 .modifier(ProblemPhotoAppearance(flagged: existing.map { needsPhotoReview($0) } ?? false))
                                 .contentShape(Rectangle())
@@ -595,6 +620,35 @@ public struct ContentView: View {
         }.padding().navigationTitle("Import")
     }
 
+    @MainActor private func trashSelectedImportRAWs() {
+        guard let source else { return }
+        let items = candidates.filter { selected.contains($0.url) && $0.kind == .raw }
+        guard !items.isEmpty else { return }
+        let alert = NSAlert(); alert.alertStyle = .warning
+        alert.messageText = "Move \(items.count) selected RAW files to Trash?"
+        alert.informativeText = "This moves the actual files from \(source.path), which may be a camera card. It does not delete JPEGs. Files referenced by the catalog will be skipped. Restore moved files from Finder’s Trash while the volume is available.\n\n" + items.prefix(5).map { $0.url.lastPathComponent }.joined(separator: "\n") + (items.count > 5 ? "\n…and \(items.count - 5) more" : "")
+        alert.addButton(withTitle: "Move RAWs to Trash"); alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        busy = true
+        Task {
+            let access = source.startAccessingSecurityScopedResource()
+            defer { if access { source.stopAccessingSecurityScopedResource() }; busy = false }
+            var moved = 0, errors: [String] = []
+            let protected = Set(assets.map { resolvedURL(for: $0).standardizedFileURL.resolvingSymlinksInPath().path })
+            for item in items {
+                if protected.contains(item.url.standardizedFileURL.resolvingSymlinksInPath().path) {
+                    errors.append("\(item.url.lastPathComponent): referenced by the catalog; use the library or Develop Trash action."); continue
+                }
+                do {
+                    try await recycleRawFile(item.url)
+                    candidates.removeAll { $0.url == item.url }; selected.remove(item.url); moved += 1
+                } catch { errors.append("\(item.url.lastPathComponent): \(error.localizedDescription)") }
+            }
+            status = "Moved \(moved) RAW files to Trash."
+            if !errors.isEmpty { errorMessage = errors.joined(separator: "\n") }
+        }
+    }
+
     @MainActor private func chooseSource() {
         DebugLog.record("Opened import folder chooser")
         let panel = NSOpenPanel()
@@ -604,15 +658,31 @@ public struct ContentView: View {
         source = url; showImporter = true; candidates = []; selected = []; busy = true; status = "Scanning…"
         Task {
             do {
-                let found = try await Task.detached(priority: .userInitiated) {
+                let snapshots = assets.map { (url: $0.sourceURL, bookmark: $0.bookmark) }
+                let scan = try await Task.detached(priority: .userInitiated) {
+                    let store = try ImportHistoryStore.applicationDefault()
+                    var existing = try store.load()
+                    var knownPaths = Set(existing.flatMap(\.locations))
+                    var additions: [ImportHistoryRecord] = []
+                    var unavailable = 0
+                    for snapshot in snapshots where !knownPaths.contains(snapshot.url.standardizedFileURL.path) {
+                        var stale = false
+                        let file = snapshot.bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? snapshot.url
+                        let access = file.startAccessingSecurityScopedResource()
+                        if let hash = try? MediaImporter.contentFingerprint(file) {
+                            additions.append(ImportHistoryRecord(fingerprint: hash, locations: [snapshot.url.standardizedFileURL.path])); knownPaths.insert(snapshot.url.standardizedFileURL.path)
+                        } else { unavailable += 1 }
+                        if access { file.stopAccessingSecurityScopedResource() }
+                    }
+                    if !additions.isEmpty { try store.merge(additions); existing = try store.load() }
                     let access = url.startAccessingSecurityScopedResource()
                     defer { if access { url.stopAccessingSecurityScopedResource() } }
-                    return try MediaImporter.scan(url)
+                    return (try MediaImporter.scan(url), existing, unavailable)
                 }.value
-                candidates = found
-                let identities = Set(assets.compactMap(\.importIdentity))
-                selected = Set(found.filter { !identities.contains($0.identity) }.map(\.url))
-                status = "Found \(found.count) files; \(found.count - selected.count) already imported."
+                candidates = scan.0; importHistory = scan.1
+                selectFilteredCandidates()
+                let unknown = scan.0.filter { $0.fingerprint == nil }.count
+                status = "Found \(scan.0.count) files; \(filteredCandidates.count) match filters. \(unknown) could not be verified; \(scan.2) existing originals unavailable for history."
             } catch { errorMessage = error.localizedDescription; status = "Scan failed." }
             busy = false
         }
@@ -621,6 +691,8 @@ public struct ContentView: View {
     @MainActor private func chooseDestination() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
+        panel.prompt = "Import here"
+        panel.message = "Choose where RawFlow should create the RAW and Other Originals folders."
         if panel.runModal() == .OK { destination = panel.url }
     }
 
@@ -640,9 +712,13 @@ public struct ContentView: View {
             }
             var imported = 0
             do {
-                var identities = Set(assets.compactMap(\.importIdentity))
+                var hashes = Set(importHistory.map(\.fingerprint))
+                let historyStore = try ImportHistoryStore.applicationDefault()
                 for item in items {
-                    if identities.contains(item.identity) { continue }
+                    status = "Checking \(item.url.lastPathComponent)…"
+                    let fingerprint = try await Task.detached(priority: .utility) { try MediaImporter.contentFingerprint(item.url) }.value
+                    if let scanned = item.fingerprint, scanned != fingerprint { throw ImportError.sourceChanged }
+                    if onlyNew && (hashes.contains(fingerprint) || importedLocation(item) != nil) { continue }
                     status = "Importing \(imported + 1) of \(items.count): \(item.url.lastPathComponent)"
                     let resultURL: URL
                     if copy, let destination {
@@ -659,13 +735,25 @@ public struct ContentView: View {
                         // A verified copy is deliberately retained if catalog insertion fails.
                         throw error
                     }
-                    identities.insert(item.identity); imported += 1; selected.remove(item.url)
+                    imported += 1; selected.remove(item.url)
+                    try historyStore.record(fingerprint: fingerprint, location: resultURL)
+                    hashes.insert(fingerprint)
                 }
                 status = "Imported \(imported) files."
                 DebugLog.record("Import finished: \(imported) file(s)")
                 libraryStatus = copy ? "Imported \(imported) files to \(destination?.path ?? "destination")." : "Imported \(imported) references. Originals remain in their current folder."
                 showImporter = false
             } catch { status = "Stopped after importing \(imported) files."; errorMessage = error.localizedDescription }
+        }
+    }
+}
+
+@MainActor private func recycleRawFile(_ url: URL) async throws {
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        NSWorkspace.shared.recycle([url]) { results, error in
+            if let error { continuation.resume(throwing: error) }
+            else if results[url] != nil { continuation.resume() }
+            else { continuation.resume(throwing: CocoaError(.fileWriteUnknown)) }
         }
     }
 }
@@ -1136,20 +1224,23 @@ private func loadPreview(url: URL, scope: URL?, bookmark: Data?, maxSize: Int, e
         let bookmark: Data?
         let recipe: EditRecipe
         let original: Bool
+        let fullResolution: Bool
     }
     @Published var image: NSImage?
     @Published var error: String?
     @Published var displayedID: UUID?
     @Published var displayedOriginal = false
+    @Published var displayedFullResolution = false
     private var pending: Request?
     private var worker: Task<Void, Never>?
     private var targetID: UUID?
     private var targetOriginal = false
+    private var targetFullResolution = false
 
-    func request(id: UUID, url: URL, bookmark: Data?, recipe: EditRecipe, original: Bool) {
+    func request(id: UUID, url: URL, bookmark: Data?, recipe: EditRecipe, original: Bool, fullResolution: Bool) {
         if targetID != id || targetOriginal != original { error = nil }
-        targetID = id; targetOriginal = original
-        pending = Request(id: id, url: url, bookmark: bookmark, recipe: recipe, original: original)
+        targetID = id; targetOriginal = original; targetFullResolution = fullResolution
+        pending = Request(id: id, url: url, bookmark: bookmark, recipe: recipe, original: original, fullResolution: fullResolution)
         if worker == nil { worker = Task { await run() } }
     }
     func stop() {
@@ -1166,16 +1257,16 @@ private func loadPreview(url: URL, scope: URL?, bookmark: Data?, maxSize: Int, e
                     let actual = resolved ?? request.url
                     let access = actual.startAccessingSecurityScopedResource()
                     defer { if access { actual.stopAccessingSecurityScopedResource() } }
-                    return try PhotoRenderer.render(url: actual, recipe: request.recipe)
+                    return try PhotoRenderer.render(url: actual, recipe: request.recipe, maximumDimension: request.fullResolution ? .greatestFiniteMagnitude : 1600)
                 }.value
                 guard !Task.isCancelled else { return }
-                if request.id == targetID && request.original == targetOriginal {
+                if request.id == targetID && request.original == targetOriginal && request.fullResolution == targetFullResolution {
                     image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                    displayedID = request.id; displayedOriginal = request.original; error = nil
+                    displayedID = request.id; displayedOriginal = request.original; displayedFullResolution = request.fullResolution; error = nil
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                if request.id == targetID && request.original == targetOriginal && pending == nil {
+                if request.id == targetID && request.original == targetOriginal && request.fullResolution == targetFullResolution && pending == nil {
                     image = nil; self.error = error.localizedDescription
                 }
             }
@@ -1208,11 +1299,15 @@ private struct DevelopView: View {
     @State private var maskMode: MaskShape?
     @State private var exportingPhoto = false
     @State private var photoExportMessage = ""
+    @State private var developViewport: ViewportState?
+    @State private var developZoomTool = false
+    @State private var developBackingScale = 1.0
+    @State private var developSourceGeometry: PreviewSourceGeometry?
     @AppStorage("RawFlow.export.quality") private var exportQuality: Double = 0.85
     @AppStorage("RawFlow.export.longEdge") private var exportLongEdge = 2560
     @AppStorage("RawFlow.export.keepMetadata") private var keepMetadata = true
 
-    private struct RenderKey: Hashable { let assetID: UUID; let recipe: EditRecipe; let original: Bool; let initialized: Bool }
+    private struct RenderKey: Hashable { let assetID: UUID; let recipe: EditRecipe; let original: Bool; let initialized: Bool; let fullResolution: Bool }
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -1222,6 +1317,15 @@ private struct DevelopView: View {
                 Toggle(showOriginal ? "Showing Before" : "Showing After", isOn: $showOriginal).toggleStyle(.button)
                     .keyboardShortcut("\\", modifiers: []).help("Toggle before and after")
                 Button("Export Photo…") { exportPhoto() }.disabled(!initialized || exportingPhoto)
+                if asset.mediaKind == MediaKind.raw.rawValue {
+                    Button("Move RAW to Trash…") { trashDevelopRAW() }.disabled(exportingPhoto)
+                }
+                Button { developZoomTool.toggle() } label: { Image(systemName: "magnifyingglass") }
+                    .tint(developZoomTool ? .orange : .accentColor)
+                    .keyboardShortcut("z", modifiers: [.shift]).help("Zoom rectangle (Shift-Z)")
+                if developZoomTool { Text("Drag to zoom; Esc exits").font(.caption) }
+                Button { updateDevelopViewport { $0.fit() } } label: { Text("Fit") }
+                if developViewport?.isFit == false && !renderer.displayedFullResolution { Text("Rendering full resolution…").font(.caption) }
                 if initialized {
                     Button("Done") { saveAndClose() }.keyboardShortcut(.defaultAction)
                 } else {
@@ -1234,19 +1338,36 @@ private struct DevelopView: View {
                     Color(nsColor: .darkGray)
                     if let rendered = renderer.image, renderer.displayedID == asset.id, renderer.displayedOriginal == showOriginal {
                         GeometryReader { proxy in
-                            let available = CGSize(width: max(1, proxy.size.width - 32), height: max(1, proxy.size.height - 32))
-                            let factor = min(available.width / max(rendered.size.width, 1), available.height / max(rendered.size.height, 1))
-                            let display = CGSize(width: rendered.size.width * factor, height: rendered.size.height * factor)
-                            ZStack {
-                                Image(nsImage: rendered).resizable().scaledToFit().frame(width: display.width, height: display.height)
+                            let geometry = developSourceGeometry
+                            let swaps = (5...8).contains(geometry?.orientation ?? 1)
+                            let imagePixels = geometry.map { AFSize(width: swaps ? $0.sensorSize.height : $0.sensorSize.width, height: swaps ? $0.sensorSize.width : $0.sensorSize.height) } ?? AFSize(width: rendered.size.width, height: rendered.size.height)
+                            let size = AFSize(width: max(1, proxy.size.width), height: max(1, proxy.size.height))
+                            let current = developViewport ?? ViewportState(imageSize: imagePixels, viewSize: size, backingScale: developBackingScale)!
+                            let rect = current.imageRect
+                            ZStack(alignment: .topLeading) {
+                                Image(nsImage: rendered).resizable().interpolation(current.scale > 2 ? .none : .high)
+                                    .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
                                 if let mode = maskMode, !showOriginal {
                                     MaskDrawingOverlay(shape: mode) { points in
                                         recipe.lightingMask = LightingMask(shape: mode, points: points)
                                         if recipe.localExposure == 0 { recipe.localExposure = 0.65 }
                                         maskMode = nil
-                                    }.frame(width: display.width, height: display.height)
+                                    }.frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+                                } else {
+                                    ViewportInteraction(zoomTool: developZoomTool, imageRect: rect,
+                                        onDoubleClick: { point in updateDevelopViewport { if $0.isFit { $0.zoom(to: 1, at: point) } else { $0.fit() } } },
+                                        onRectangle: { start, end in updateDevelopViewport { _ = $0.zoom(from: start, to: end) } },
+                                        onZoom: { factor, point in updateDevelopViewport { $0.zoom(to: $0.scale*factor, at: point) } },
+                                        onStepOut: { point in updateDevelopViewport { $0.zoom(to: $0.step(up: false), at: point) } },
+                                        onPan: { dx, dy in updateDevelopViewport { $0.pan(dx: dx, dy: dy) } },
+                                        onExitTool: { developZoomTool = false }, onBackingScale: { developBackingScale = $0 })
+                                        .frame(width: size.width, height: size.height).accessibilityLabel("Develop photo zoom and pan")
                                 }
-                            }.frame(width: proxy.size.width, height: proxy.size.height)
+                            }.frame(width: size.width, height: size.height, alignment: .topLeading).clipped()
+                            .onAppear { configureDevelopViewport(image: imagePixels, view: size) }
+                            .onChange(of: proxy.size) { _, _ in configureDevelopViewport(image: imagePixels, view: size) }
+                            .onChange(of: developSourceGeometry?.sensorSize) { _, _ in configureDevelopViewport(image: imagePixels, view: size) }
+                            .onChange(of: developBackingScale) { _, _ in configureDevelopViewport(image: imagePixels, view: size) }
                         }
                     }
                     else if let renderError = renderer.error { ContentUnavailableView("Cannot display photo", systemImage: "exclamationmark.triangle", description: Text(renderError)) }
@@ -1380,9 +1501,16 @@ private struct DevelopView: View {
             do { recipe = try asset.recipe(); initialized = true }
             catch { saveError = "Could not read this photo’s saved settings: \(error.localizedDescription)" }
         }
-        .onChange(of: RenderKey(assetID: asset.id, recipe: recipe, original: showOriginal, initialized: initialized), initial: true) { _, key in
+        .onChange(of: RenderKey(assetID: asset.id, recipe: recipe, original: showOriginal, initialized: initialized, fullResolution: developViewport?.isFit == false), initial: true) { _, key in
             guard key.initialized else { return }
-            renderer.request(id: key.assetID, url: asset.sourceURL, bookmark: asset.bookmark, recipe: key.original ? EditRecipe() : key.recipe, original: key.original)
+            renderer.request(id: key.assetID, url: asset.sourceURL, bookmark: asset.bookmark, recipe: key.original ? EditRecipe() : key.recipe, original: key.original, fullResolution: key.fullResolution)
+        }
+        .task(id: asset.id) {
+            developSourceGeometry = nil
+            let item = PreviewItem(url: asset.sourceURL, scope: nil, bookmark: asset.bookmark, assetID: asset.id)
+            let geometry = await cancellablePreviewWork { loadSourceGeometry(item) }
+            guard !Task.isCancelled else { return }
+            developSourceGeometry = geometry
         }
         .onDisappear { renderer.stop() }
         .onChange(of: renderer.error) { _, value in if let value { DebugLog.lastError = "Render: " + value } }
@@ -1390,6 +1518,15 @@ private struct DevelopView: View {
         .alert("Develop error", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
             Button("OK") { saveError = nil }
         } message: { Text(saveError ?? "") }
+    }
+
+    private func configureDevelopViewport(image: AFSize, view: AFSize) {
+        if developViewport == nil { developViewport = ViewportState(imageSize: image, viewSize: view, backingScale: developBackingScale) }
+        else { developViewport?.resize(viewSize: view, imageSize: image, backingScale: developBackingScale) }
+    }
+    private func updateDevelopViewport(_ action: (inout ViewportState) -> Void) {
+        guard var viewport = developViewport else { return }
+        action(&viewport); developViewport = viewport
     }
 
     @MainActor private func autoBeautify() {
@@ -1428,22 +1565,56 @@ private struct DevelopView: View {
         }
     }
 
+    @MainActor private func trashDevelopRAW() {
+        guard asset.mediaKind == MediaKind.raw.rawValue else { return }
+        var stale = false
+        let url = asset.bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? asset.sourceURL
+        let normalized = url.standardizedFileURL.resolvingSymlinksInPath()
+        guard !catalogAssets.contains(where: { other in
+            guard other.id != asset.id else { return false }
+            var otherStale = false
+            let otherURL = other.bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &otherStale) } ?? other.sourceURL
+            return otherURL.standardizedFileURL.resolvingSymlinksInPath() == normalized
+        }) else {
+            saveError = "Another catalog entry references this file. Remove the duplicate reference before moving it to Trash."; return
+        }
+        let alert = NSAlert(); alert.alertStyle = .warning
+        alert.messageText = "Move this RAW file to Trash?"
+        alert.informativeText = "This moves the actual RAW file, not just its catalog entry:\n\(url.path)\n\nThe catalog entry and any unsaved Develop changes will be removed. Restore the file using Finder’s Trash."
+        alert.addButton(withTitle: "Move RAW to Trash"); alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        exportingPhoto = true
+        Task {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() }; exportingPhoto = false }
+            do {
+                try await recycleRawFile(url)
+                context.delete(asset)
+                do { try context.save(); onDone() }
+                catch { context.rollback(); saveError = "The RAW moved to Trash but the catalog could not be updated. Restore it in Finder’s Trash: \(error.localizedDescription)" }
+            } catch { saveError = "Could not move the RAW to Trash: \(error.localizedDescription)" }
+        }
+    }
+
     @MainActor private func exportPhoto() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.jpeg]
-        panel.nameFieldStringValue = JPEGExporter.dateFilename(asset.captureDate ?? asset.importedAt)
+        panel.nameFieldStringValue = asset.sourceURL.deletingPathExtension().lastPathComponent + ".jpg"
+        let parent = asset.sourceURL.deletingLastPathComponent()
+        panel.directoryURL = parent.lastPathComponent.caseInsensitiveCompare("RAW") == .orderedSame ? parent.deletingLastPathComponent() : parent
+        panel.message = "Export a full-resolution JPEG. Choose where to save it."
         panel.prompt = "Export"
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         let item = ExportItem(sourceURL: asset.sourceURL, bookmark: asset.bookmark, recipe: recipe)
         let originals = catalogAssets.map(\.sourceURL)
-        let quality = exportQuality, maxDimension: Int? = exportLongEdge == 0 ? nil : exportLongEdge, preserveMetadata = keepMetadata
+        let quality = exportQuality, preserveMetadata = keepMetadata
         exportingPhoto = true
         photoExportMessage = ""
         Task {
             defer { exportingPhoto = false }
             do {
                 _ = try await Task.detached(priority: .userInitiated) {
-                    try JPEGExporter.export(item, destination: destination, quality: quality, maximumDimension: maxDimension, keepMetadata: preserveMetadata, replaceExisting: true, protectedOriginals: originals)
+                    try JPEGExporter.export(item, destination: destination, quality: quality, maximumDimension: nil, keepMetadata: preserveMetadata, replaceExisting: true, protectedOriginals: originals)
                 }.value
                 photoExportMessage = "Exported to \(destination.lastPathComponent)."
             } catch { saveError = "Could not export photo: \(error.localizedDescription)" }
