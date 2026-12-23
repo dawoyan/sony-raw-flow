@@ -26,6 +26,54 @@ final class ColorRecipeTests: XCTestCase {
         XCTAssertEqual(old.hueSaturation, Array(repeating: 0, count: 8))
     }
 
+
+        var rgba = [UInt8](repeating: 255, count: 64 * 64 * 4)
+        for y in 0..<64 { for x in 0..<64 {
+            let i = (y * 64 + x) * 4
+            let color: (UInt8, UInt8, UInt8) = y < 32 ? (72, 68, 100) : (221, 220, 226)
+            rgba[i] = color.0; rgba[i + 1] = color.1; rgba[i + 2] = color.2
+        } }
+        let suggestion = try XCTUnwrap(HazeCastAnalyzer.estimate(width: 64, height: 64, rgba: rgba))
+        XCTAssertGreaterThan(suggestion.blackOffsetsLinear.2, suggestion.blackOffsetsLinear.0)
+        XCTAssertLessThan(suggestion.whiteBalanceGains.2, 1)
+        XCTAssertFalse(suggestion.skipped)
+        var recipe = EditRecipe()
+        suggestion.applying(to: &recipe, strength: 1)
+        XCTAssertEqual(recipe.blackPointBlue, suggestion.blackOffsetsLinear.2)
+        XCTAssertEqual(recipe.whiteBalanceBlue, suggestion.whiteBalanceGains.2)
+    }
+
+    func testHighKeyAndFogAreSkipped() throws {
+        let highKey = [UInt8](repeating: 235, count: 32 * 32 * 4)
+        XCTAssertTrue(try XCTUnwrap(HazeCastAnalyzer.estimate(width: 32, height: 32, rgba: highKey)).skipped)
+        let fog = [UInt8](repeating: 128, count: 32 * 32 * 4)
+        XCTAssertTrue(try XCTUnwrap(HazeCastAnalyzer.estimate(width: 32, height: 32, rgba: fog)).skipped)
+    }
+
+    func testSyntheticBlueShadowOffsetAndNeutralSnowEstimate() throws {
+        var rgba = [UInt8](repeating: 255, count: 64 * 64 * 4)
+        for y in 0..<64 { for x in 0..<64 {
+            let i = (y * 64 + x) * 4
+            let color: (UInt8, UInt8, UInt8) = y < 32 ? (72, 68, 100) : (221, 220, 226)
+            rgba[i] = color.0; rgba[i + 1] = color.1; rgba[i + 2] = color.2
+        } }
+        let suggestion = try XCTUnwrap(HazeCastAnalyzer.estimate(width: 64, height: 64, rgba: rgba))
+        XCTAssertGreaterThan(suggestion.blackOffsetsLinear.2, suggestion.blackOffsetsLinear.0)
+        XCTAssertLessThan(suggestion.whiteBalanceGains.2, 1)
+        XCTAssertFalse(suggestion.skipped)
+        var recipe = EditRecipe()
+        suggestion.applying(to: &recipe, strength: 1)
+        XCTAssertEqual(recipe.blackPointBlue, suggestion.blackOffsetsLinear.2)
+        XCTAssertEqual(recipe.whiteBalanceBlue, suggestion.whiteBalanceGains.2)
+    }
+
+    func testHighKeyAndFogAreSkipped() throws {
+        let highKey = [UInt8](repeating: 235, count: 32 * 32 * 4)
+        XCTAssertTrue(try XCTUnwrap(HazeCastAnalyzer.estimate(width: 32, height: 32, rgba: highKey)).skipped)
+        let fog = [UInt8](repeating: 128, count: 32 * 32 * 4)
+        XCTAssertTrue(try XCTUnwrap(HazeCastAnalyzer.estimate(width: 32, height: 32, rgba: fog)).skipped)
+    }
+
     func testNewColorRecipeRoundTrips() throws {
         var recipe = EditRecipe()
         recipe.whites = 0.4

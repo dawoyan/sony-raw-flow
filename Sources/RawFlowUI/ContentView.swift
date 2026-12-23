@@ -1364,6 +1364,11 @@ private struct DevelopView: View {
     @State private var retouchOffsetY = 0.0
     @State private var exportingPhoto = false
     @State private var photoExportMessage = ""
+    @State private var hazeCastSuggestion: HazeCastSuggestion?
+    @State private var hazeCastBaseRecipe: EditRecipe?
+    @State private var hazeCastStrength = 0.7
+    @State private var hazeCastMessage = ""
+    @State private var hazeCastWorking = false
     @State private var developViewport: ViewportState?
     @State private var developZoomTool = false
     @State private var developBackingScale = 1.0
@@ -1539,6 +1544,19 @@ private struct DevelopView: View {
                     control("Contrast", value: $recipe.contrast, range: 0.7...1.3, defaultValue: 1)
                     control("Highlights", value: Binding(get: { -recipe.highlights }, set: { recipe.highlights = -$0 }), range: -0.75...0.75, defaultValue: 0)
                     control("Shadows", value: $recipe.shadows, range: -0.75...0.75, defaultValue: 0)
+                    Button("Fix Haze & Cast") { fixHazeCast() }.disabled(hazeCastWorking)
+                    if hazeCastSuggestion != nil {
+                        HStack {
+                            Text("Strength").font(.caption)
+                            Slider(value: $hazeCastStrength, in: 0...1).onChange(of: hazeCastStrength) { _, _ in applyHazeCastStrength() }
+                            Text("\(Int(hazeCastStrength * 100))%").font(.caption.monospacedDigit())
+                        }
+                        HStack {
+                            Button("Undo") { undoDevelop(); hazeCastSuggestion = nil; hazeCastBaseRecipe = nil }
+                            Toggle("Before", isOn: $showOriginal).toggleStyle(.button)
+                        }
+                    }
+                    if !hazeCastMessage.isEmpty { Text(hazeCastMessage).font(.caption).foregroundStyle(.secondary) }
                     control("Whites", value: $recipe.whites, range: -1...1, defaultValue: 0)
                     control("Blacks", value: $recipe.blacks, range: -1...1, defaultValue: 0)
                     control("Midtones", value: $recipe.midtones, range: -1...1, defaultValue: 0)
@@ -1819,6 +1837,38 @@ private struct DevelopView: View {
         }
     }
 
+    private func fixHazeCast() {
+        guard !hazeCastWorking else { return }
+        hazeCastWorking = true
+        hazeCastMessage = "Analyzing this photo…"
+        let requestID = asset.id, url = asset.sourceURL, bookmark = asset.bookmark
+        Task {
+            let suggestion = await Task.detached(priority: .userInitiated) { () -> HazeCastSuggestion? in
+                var stale = false
+                let resolved = bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? url
+                let access = resolved.startAccessingSecurityScopedResource()
+                defer { if access { resolved.stopAccessingSecurityScopedResource() } }
+                guard let neutral = try? PhotoRenderer.render(url: resolved, recipe: EditRecipe(), maximumDimension: 1600) else { return nil }
+                return HazeCastAnalyzer.estimate(neutral)
+            }.value
+            hazeCastWorking = false
+            guard asset.id == requestID else { return }
+            guard let suggestion else { hazeCastMessage = "Could not analyze this image."; return }
+            guard !suggestion.skipped else { hazeCastSuggestion = nil; hazeCastMessage = suggestion.reason; return }
+            hazeCastBaseRecipe = recipe
+            hazeCastSuggestion = suggestion
+            applyHazeCastStrength()
+            hazeCastMessage = "\(suggestion.reason) (confidence \(Int(suggestion.confidence * 100))%)."
+        }
+    }
+
+    private func applyHazeCastStrength() {
+        guard let suggestion = hazeCastSuggestion, var base = hazeCastBaseRecipe else { return }
+        suggestion.applying(to: &base, strength: hazeCastStrength)
+        recipe = base
+        showOriginal = false
+    }
+
     private func applyLook(_ look: String) {
         var next = EditRecipe()
         switch look {
@@ -1871,6 +1921,7 @@ private struct DevelopView: View {
         do {
             let nextRecipe = try photo.recipe()
             showOriginal = false
+            hazeCastSuggestion = nil; hazeCastBaseRecipe = nil; hazeCastMessage = ""
             beforeBeautify = nil; beautifyMessage = ""; photoExportMessage = ""; maskMode = nil
             retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll(); retouchDonorID = nil
             editHistory.clear(); sliderHistoryStart = nil
