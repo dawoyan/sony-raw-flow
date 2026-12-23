@@ -77,7 +77,7 @@ Highlights and Shadows sliders use negative values to darken and positive values
 
 ### MergeKit prototype
 
-`Packages/MergeKit` contains an isolated experimental Clean Burst algorithm prototype for synthetic linear single-channel frames. It searches integer translations and averages the common overlap. It is not connected to the app and does not yet decode RAW, validate camera metadata, reject motion or misalignment, use Metal, or produce an editable master. The prototype must not be used for actual photo merges. No real-image quality, performance, memory, or source-integrity claims have been verified.
+`Packages/MergeKit` contains experimental burst-processing components: linear RGB merging with shared channel decisions, translation-only pyramid alignment, provisional noise estimation, and a macOS RAW decoder that renders regions. These components are not yet connected into a complete merge tool. Rotation, local alignment, robust motion handling, output files and reports remain unfinished. The RAW decoder has not been tested on a Sony file, and the prototype must not be used for actual photo merges. No real-image quality, performance, memory, or source-integrity claims have been verified.
 
 Run its tests with `swift test --package-path Packages/MergeKit`.
 
