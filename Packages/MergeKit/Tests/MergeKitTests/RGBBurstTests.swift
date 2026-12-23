@@ -28,4 +28,10 @@ final class RGBBurstTests: XCTestCase {
         XCTAssertEqual(match.translation.y, shiftY, accuracy: 0.25)
     }
 
+    func testNoiseModelIncreasesWithBrightness() throws {
+        let model = try NoiseModel(readNoise: 0.01, shotNoise: 0.001)
+        XCTAssertGreaterThan(model.sigma(luminance: 0.8), model.sigma(luminance: 0.1))
+        XCTAssertThrowsError(try NoiseModel(readNoise: 0, shotNoise: -1))
+    }
+
 }

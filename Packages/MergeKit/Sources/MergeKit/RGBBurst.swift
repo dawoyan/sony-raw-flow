@@ -28,9 +28,9 @@ public struct RGBBurstResult: Sendable {
 public enum RGBMerger {
     /// The first image is the reference. A single RGB-distance decision is used
     /// for all channels; outside samples are omitted. Sigma is in linear units.
-    public static func merge(_ frames: [RGBFrame], translations: [SubpixelTranslation], noiseSigma: Float) throws -> RGBBurstResult {
+    public static func merge(_ frames: [RGBFrame], translations: [SubpixelTranslation], noiseSigma: Float, shotNoise: Float = 0) throws -> RGBBurstResult {
         guard (2...8).contains(frames.count), translations.count == frames.count else { throw MergeError.insufficientFrames }
-        guard noiseSigma.isFinite, noiseSigma > 0, translations.allSatisfy({ $0.x.isFinite && $0.y.isFinite }), translations[0] == SubpixelTranslation(x: 0, y: 0) else { throw MergeError.invalidFrame }
+        guard noiseSigma.isFinite, noiseSigma > 0, shotNoise.isFinite, shotNoise >= 0, translations.allSatisfy({ $0.x.isFinite && $0.y.isFinite }), translations[0] == SubpixelTranslation(x: 0, y: 0) else { throw MergeError.invalidFrame }
         let w = frames[0].width, h = frames[0].height
         guard frames.allSatisfy({ $0.width == w && $0.height == h }) else { throw MergeError.dimensionsMismatch }
         var output = frames[0].pixels, mask = [Float](repeating: 0, count: w*h)
@@ -53,7 +53,9 @@ public enum RGBMerger {
                     }
                     let rgb = [sample(0), sample(1), sample(2)]
                     let difference = (pow(rgb[0]-ref.0,2)+pow(rgb[1]-ref.1,2)+pow(rgb[2]-ref.2,2))/3
-                    if difference > 18*noiseSigma*noiseSigma { rejected += 1; continue }
+                    let luminance = max(0, 0.2289746*ref.0 + 0.6917385*ref.1 + 0.0792869*ref.2)
+                    let variance = noiseSigma*noiseSigma + shotNoise*luminance
+                    if difference > 18*variance { rejected += 1; continue }
                     for c in 0..<3 { sums[c] += Double(rgb[c]) }; accepted += 1
                 }
                 for c in 0..<3 { output[i+c] = Float(sums[c]/Double(accepted)) }
