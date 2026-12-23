@@ -17,18 +17,25 @@ public enum RenderError: LocalizedError {
 
 /// Shared context avoids repeatedly creating expensive Metal resources.
 public enum PhotoRenderer {
+    private static let outputColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private static let context: CIContext = {
-        if let device = MTLCreateSystemDefaultDevice() { return CIContext(mtlDevice: device) }
-        return CIContext()
+        let options: [CIContextOption: Any] = [.workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!, .outputColorSpace: outputColorSpace]
+        if let device = MTLCreateSystemDefaultDevice() { return CIContext(mtlDevice: device, options: options) }
+        return CIContext(options: options)
     }()
 
-    private static let softwareContext = CIContext(options: [.useSoftwareRenderer: true])
+    private static let softwareContext = CIContext(options: [.useSoftwareRenderer: true, .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!, .outputColorSpace: outputColorSpace])
 
     public static func render(url: URL, recipe: EditRecipe, maximumDimension: CGFloat = 1600) throws -> CGImage {
         let image: CIImage
         var rawExposureApplied = false
         if url.pathExtension.lowercased() == "arw", let raw = CIRAWFilter(imageURL: url) {
             if raw.isLensCorrectionSupported { raw.isLensCorrectionEnabled = recipe.lensCorrection }
+            // CIRAWFilter defaults to a full global tone curve and shadow lift. Keep
+            // RAW decoding neutral so RawFlow's editable recipe owns visible tone.
+            raw.boostAmount = 0
+            raw.boostShadowAmount = 1
+            if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
             raw.exposure = Float(recipe.exposure)
             rawExposureApplied = true
             guard let output = raw.outputImage else { throw RenderError.cannotDecode }
@@ -141,7 +148,7 @@ public enum PhotoRenderer {
             let filter = CIFilter.sharpenLuminance(); filter.inputImage = output; filter.sharpness = Float(recipe.sharpening)
             guard let adjusted = filter.outputImage else { throw RenderError.cannotRender }; output = adjusted
         }
-        guard let result = context.createCGImage(output, from: output.extent) ?? softwareContext.createCGImage(output, from: output.extent) else { throw RenderError.cannotRender }
+        guard let result = context.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: outputColorSpace) ?? softwareContext.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: outputColorSpace) else { throw RenderError.cannotRender }
         guard !recipe.retouchStrokes.isEmpty else { return result }
         let retouchColorSpace = result.colorSpace?.model == .rgb ? result.colorSpace : CGColorSpace(name: CGColorSpace.sRGB)
         var pixels = try RetouchBitmap.pixels(result, colorSpace: retouchColorSpace)
