@@ -6,7 +6,7 @@ import SonyAFVision
 
 func escape(_ value: String) -> String { value.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;") }
 func rectJSON(_ r: AFRect) -> [String: Double] { ["x":r.x,"y":r.y,"width":r.width,"height":r.height] }
-func overlay(_ image: CGImage, result: SonyAFResult, space: SonyCoordinateSpace, url: URL) throws -> [String: Double]? {
+func overlay(_ image: CGImage, result: SonyAFResult, sensorSize: AFSize?, space: SonyCoordinateSpace, url: URL) throws -> [String: Double]? {
     let w = image.width, h = image.height
     guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
           let context = NSGraphicsContext(bitmapImageRep: bitmap) else { throw NSError(domain: "sonyaf-validate", code: 1) }
@@ -14,7 +14,7 @@ func overlay(_ image: CGImage, result: SonyAFResult, space: SonyCoordinateSpace,
     NSImage(cgImage: image, size: NSSize(width: w,height: h)).draw(in: NSRect(x: 0,y: 0,width: w,height: h))
     var mapped: [String: Double]?
     if let focus = result.info.focusPoint, focus.rawValues.count >= 2,
-       let transform = ImageTransform(sensorSize: AFSize(width: Double(focus.rawValues[0]), height: Double(focus.rawValues[1])), viewSize: AFSize(width: Double(w), height: Double(h)), orientation: result.info.orientation ?? 1, coordinateSpace: space), let point = transform.forward(focus.value) {
+       let transform = ImageTransform(sensorSize: sensorSize ?? AFSize(width: Double(focus.rawValues[0]), height: Double(focus.rawValues[1])), viewSize: AFSize(width: Double(w), height: Double(h)), orientation: result.info.orientation ?? 1, coordinateSpace: space), let point = transform.forward(focus.value) {
         mapped = ["x":point.x/Double(w),"y":point.y/Double(h)]
         NSColor.systemOrange.setStroke()
         let p = NSBezierPath(rect: NSRect(x: point.x-12,y: Double(h)-point.y-12,width: 24,height: 24)); p.lineWidth = 3
@@ -39,15 +39,27 @@ func run() throws {
     if files.isEmpty { html += "<p>No ARW files found.</p>" }
     for (index, url) in files.enumerated() {
         let result = SonyAFReader.read(url: url), stem = String(format:"%04d", index)
-        var unrotated: [String: Double]?, oriented: [String: Double]?
+        var unrotated: [String: Double]?, oriented: [String: Double]?, sensorSize: AFSize?
+        var warnings = result.warnings
         if let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache:false] as CFDictionary),
            let image = CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageIfAbsent:true,kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceThumbnailMaxPixelSize:1600] as CFDictionary) {
-            unrotated = try overlay(image, result: result, space: .unrotated, url: output.appendingPathComponent("\(stem)-unrotated.png"))
-            oriented = try overlay(image, result: result, space: .displayOriented, url: output.appendingPathComponent("\(stem)-display.png"))
+            if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+               let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+               let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue, width > 0, height > 0 {
+                sensorSize = AFSize(width: width, height: height)
+                let swaps = (5...8).contains(result.info.orientation ?? 1)
+                let expected = swaps ? height/width : width/height
+                if abs((Double(image.width)/Double(image.height))/expected - 1) > 0.005 {
+                    warnings.append("Preview aspect differs from full image; overlay alignment is unverified.")
+                }
+            }
+            unrotated = try overlay(image, result: result, sensorSize: sensorSize, space: .unrotated, url: output.appendingPathComponent("\(stem)-unrotated.png"))
+            oriented = try overlay(image, result: result, sensorSize: sensorSize, space: .displayOriented, url: output.appendingPathComponent("\(stem)-display.png"))
         }
         let vision = try? FocusAnalyzer.analyze(url: url, focusPoint: result.info.focusPoint?.value, orientation: result.info.orientation ?? 1)
         let tags = Dictionary(uniqueKeysWithValues: result.info.rawSonyTags.map { (String(format:"0x%04x", Int($0.key)), $0.value) })
-        var report: [String: Any] = ["file":url.lastPathComponent,"model":result.info.model ?? "unknown","orientation":result.info.orientation ?? 1,"rawTags":tags,"warnings":result.warnings,"coordinateSpaceVerified":false,"faces":vision?.faces.map(rectJSON) ?? [],"eyes":vision?.eyes.map { rectJSON($0.rect) } ?? []]
+        var report: [String: Any] = ["file":url.lastPathComponent,"model":result.info.model ?? "unknown","orientation":result.info.orientation ?? 1,"rawTags":tags,"warnings":warnings,"coordinateSpaceVerified":false,"faces":vision?.faces.map(rectJSON) ?? [],"eyes":vision?.eyes.map { rectJSON($0.rect) } ?? []]
+        if let sensorSize { report["sourceImageSize"] = [sensorSize.width, sensorSize.height] }
         if let p = result.info.focusPoint { report["rawFocusLocation"] = p.rawValues; report["confidence"] = p.confidence.rawValue; if p.rawValues.count >= 2 { report["referenceSize"] = [p.rawValues[0],p.rawValues[1]] } }
         report["unrotatedMappedPoint"] = unrotated; report["displayOrientedMappedPoint"] = oriented
         try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted,.sortedKeys]).write(to: output.appendingPathComponent("\(stem).json"), options: .atomic)
