@@ -131,6 +131,10 @@ public enum PhotoRenderer {
             output = adjusted.cropped(to: output.extent)
             output = try exposureBlend(output, mask: mask, ev: min(0.2, recipe.eyeClarity * 0.2))
         }
+        if recipe.eyeLight > 0 && !recipe.eyeRegions.isEmpty {
+            let mask = try regionMask(recipe.eyeRegions, bounds: output.extent)
+            output = try exposureBlend(output, mask: mask, ev: min(0.25, recipe.eyeLight))
+        }
         if recipe.cornerExposure != 0 {
             let bounds = output.extent
             let gradient = CIFilter.radialGradient()
@@ -149,6 +153,7 @@ public enum PhotoRenderer {
             let filter = CIFilter.sharpenLuminance(); filter.inputImage = output; filter.sharpness = Float(recipe.sharpening)
             guard let adjusted = filter.outputImage else { throw RenderError.cannotRender }; output = adjusted
         }
+        output = try SubjectMaskRenderer.apply(output, adjustment: recipe.subjectMask)
         guard let result = context.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: outputColorSpace) ?? softwareContext.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: outputColorSpace) else { throw RenderError.cannotRender }
         guard !recipe.retouchStrokes.isEmpty else { return result }
         let retouchColorSpace = result.colorSpace?.model == .rgb ? result.colorSpace : CGColorSpace(name: CGColorSpace.sRGB)

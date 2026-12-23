@@ -81,6 +81,8 @@ final class ColorRecipeTests: XCTestCase {
         recipe.whiteBalanceRed = 1.04
         recipe.hueSaturation[5] = -0.2
         recipe.toneCurve = [ToneCurvePoint(input: 0.35, output: 0.42)]
+        recipe.subjectMask = SubjectMaskAdjustment(width: 2, height: 2, mask: Data([0, 255, 0, 255]), exposure: 0.3)
+        recipe.eyeLight = 0.1
         XCTAssertEqual(try JSONDecoder().decode(EditRecipe.self, from: JSONEncoder().encode(recipe)), recipe)
     }
 }

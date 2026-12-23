@@ -56,6 +56,50 @@ public struct RetouchStroke: Codable, Hashable, Sendable {
 }
 
 /// Versioned, non-destructive edit settings. The original file is never changed.
+public struct SubjectMaskAdjustment: Codable, Hashable, Sendable {
+    public var width: Int
+    public var height: Int
+    public var mask: Data
+    public var inverted: Bool
+    public var feather: Double
+    public var exposure: Double
+    public var shadows: Double
+    public var contrast: Double
+    public var saturation: Double
+    public var texture: Double
+    public var clarity: Double
+    public init(width: Int, height: Int, mask: Data, inverted: Bool = false, feather: Double = 0.015, exposure: Double = 0, shadows: Double = 0, contrast: Double = 1, saturation: Double = 1, texture: Double = 0, clarity: Double = 0) {
+        self.width = width; self.height = height; self.mask = mask; self.inverted = inverted
+        self.feather = feather; self.exposure = exposure; self.shadows = shadows; self.contrast = contrast
+        self.saturation = saturation; self.texture = texture; self.clarity = clarity
+    }
+}
+
+public enum SubjectMaskBrush {
+    public static func apply(_ adjustment: SubjectMaskAdjustment, points: [MaskPoint], diameter: Double, include: Bool) -> SubjectMaskAdjustment {
+        guard adjustment.width > 0, adjustment.height > 0, adjustment.mask.count == adjustment.width * adjustment.height, !points.isEmpty else { return adjustment }
+        var result = adjustment
+        let radius = max(1, Int((max(0.001, diameter) * Double(min(result.width, result.height)) / 2).rounded()))
+        result.mask.withUnsafeMutableBytes { raw in
+            guard let pixels = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for point in points {
+                let cx = Int((max(0, min(1, point.x)) * Double(result.width - 1)).rounded()), cy = Int((max(0, min(1, point.y)) * Double(result.height - 1)).rounded())
+                let lowY = max(0, cy-radius), highY = min(result.height-1, cy+radius)
+                let lowX = max(0, cx-radius), highX = min(result.width-1, cx+radius)
+                guard lowY <= highY, lowX <= highX else { continue }
+                for y in lowY...highY { for x in lowX...highX {
+                    let distance = hypot(Double(x-cx), Double(y-cy)) / Double(radius)
+                    guard distance <= 1 else { continue }
+                    let blend = Double(max(0, min(255, ((1-distance)*255).rounded()))) / 255
+                    let index = y * result.width + x, target = include ? 255.0 : 0.0
+                    pixels[index] = UInt8(max(0, min(255, (Double(pixels[index])*(1-blend)+target*blend).rounded())))
+                } }
+            }
+        }
+        return result
+    }
+}
+
 public struct EditRecipe: Codable, Hashable, Sendable {
     public var version: Int
     public var exposure: Double
@@ -73,6 +117,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     public var dehaze: Double = 0
     public var hueSaturation: [Double] = Array(repeating: 0, count: 8)
     public var toneCurve: [ToneCurvePoint] = []
+    public var subjectMask: SubjectMaskAdjustment?
 
     public var highlights: Double = 0
     public var shadows: Double = 0
@@ -88,6 +133,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     public var eyeRegions: [FaceRegion] = []
     public var faceBrightness: Double = 0
     public var eyeClarity: Double = 0
+    public var eyeLight: Double = 0
     public var cornerExposure: Double = 0
     public var localExposure: Double = 0
     public var maskFeather: Double = 0.25
@@ -102,7 +148,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, exposure, contrast, saturation, whites, blacks, midtones, blackPointRed, blackPointGreen, blackPointBlue, whiteBalanceRed, whiteBalanceGreen, whiteBalanceBlue, dehaze, hueSaturation, toneCurve, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, cornerExposure, localExposure, maskFeather, lightingMask, retouchStrokes
+        case version, exposure, contrast, saturation, whites, blacks, midtones, blackPointRed, blackPointGreen, blackPointBlue, whiteBalanceRed, whiteBalanceGreen, whiteBalanceBlue, dehaze, hueSaturation, toneCurve, subjectMask, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, eyeLight, cornerExposure, localExposure, maskFeather, lightingMask, retouchStrokes
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -123,6 +169,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         let hue = try c.decodeIfPresent([Double].self, forKey: .hueSaturation) ?? []
         hueSaturation = Array((hue + Array(repeating: 0, count: 8)).prefix(8))
         toneCurve = try c.decodeIfPresent([ToneCurvePoint].self, forKey: .toneCurve) ?? []
+        subjectMask = try c.decodeIfPresent(SubjectMaskAdjustment.self, forKey: .subjectMask)
         highlights = try c.decodeIfPresent(Double.self, forKey: .highlights) ?? 0
         shadows = try c.decodeIfPresent(Double.self, forKey: .shadows) ?? 0
         temperature = try c.decodeIfPresent(Double.self, forKey: .temperature) ?? 0
@@ -137,6 +184,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         eyeRegions = try c.decodeIfPresent([FaceRegion].self, forKey: .eyeRegions) ?? []
         faceBrightness = try c.decodeIfPresent(Double.self, forKey: .faceBrightness) ?? 0
         eyeClarity = try c.decodeIfPresent(Double.self, forKey: .eyeClarity) ?? 0
+        eyeLight = try c.decodeIfPresent(Double.self, forKey: .eyeLight) ?? 0
         cornerExposure = try c.decodeIfPresent(Double.self, forKey: .cornerExposure) ?? 0
         localExposure = try c.decodeIfPresent(Double.self, forKey: .localExposure) ?? 0
         maskFeather = try c.decodeIfPresent(Double.self, forKey: .maskFeather) ?? 0.25

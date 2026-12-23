@@ -1369,6 +1369,12 @@ private struct DevelopView: View {
     @State private var hazeCastStrength = 0.7
     @State private var hazeCastMessage = ""
     @State private var hazeCastWorking = false
+    @State private var subjectMaskWorking = false
+    @State private var subjectMaskMessage = ""
+    @State private var subjectMaskBrushMode = false
+    @State private var subjectMaskBrushIncludes = true
+    @State private var subjectMaskBrushDiameter = 0.08
+    @State private var eyeBrushMode = false
     @State private var developViewport: ViewportState?
     @State private var developZoomTool = false
     @State private var developBackingScale = 1.0
@@ -1424,6 +1430,13 @@ private struct DevelopView: View {
                                     .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
                                 if retouchMode != nil, !showOriginal {
                                     RetouchDrawingOverlay(strokes: $pendingRetouch, brushSize: retouchBrushSize, hardness: retouchHardness, strength: retouchStrength, onStrokeAdded: { pendingRedo.removeAll() })
+                                        .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+                                } else if subjectMaskBrushMode, recipe.subjectMask != nil, !showOriginal {
+                                    SubjectMaskDrawingOverlay(diameter: subjectMaskBrushDiameter, include: subjectMaskBrushIncludes) { points in
+                                        if let current = recipe.subjectMask { recipe.subjectMask = SubjectMaskBrush.apply(current, points: points, diameter: subjectMaskBrushDiameter, include: subjectMaskBrushIncludes) }
+                                    }.frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+                                } else if eyeBrushMode, !showOriginal {
+                                    EyeRegionDrawingOverlay { region in recipe.eyeRegions.append(region); eyeBrushMode = false }
                                         .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
                                 } else if let mode = maskMode, !showOriginal {
                                     MaskDrawingOverlay(shape: mode) { points in
@@ -1583,6 +1596,37 @@ private struct DevelopView: View {
                         control("Curve output", value: Binding(get: { recipe.toneCurve[0].output }, set: { recipe.toneCurve[0].output = $0 }), range: 0...1, defaultValue: 0.5)
                         Button("Reset tone curve") { recipe.toneCurve = [] }
                     }
+                    Divider()
+                    Text("Subject and eyes").font(.headline)
+                    Button("Detect Subject Mask") { detectSubjectMask() }.disabled(subjectMaskWorking)
+                    if subjectMaskWorking { ProgressView("Finding subject…").controlSize(.small) }
+                    if !subjectMaskMessage.isEmpty { Text(subjectMaskMessage).font(.caption).foregroundStyle(.secondary) }
+                    if recipe.subjectMask != nil {
+                        Toggle("Background instead of subject", isOn: Binding(get: { recipe.subjectMask?.inverted ?? false }, set: { value in
+                            guard var mask = recipe.subjectMask else { return }; mask.inverted = value; recipe.subjectMask = mask
+                        }))
+                        maskAdjustmentControl("Mask feather", keyPath: \.feather, range: 0...0.08, defaultValue: 0.015)
+                        maskAdjustmentControl("Subject exposure", keyPath: \.exposure, range: -2...2, defaultValue: 0)
+                        maskAdjustmentControl("Subject shadows", keyPath: \.shadows, range: -1...1, defaultValue: 0)
+                        maskAdjustmentControl("Subject contrast", keyPath: \.contrast, range: 0.5...1.5, defaultValue: 1)
+                        maskAdjustmentControl("Subject saturation", keyPath: \.saturation, range: 0...1.5, defaultValue: 1)
+                        maskAdjustmentControl("Subject texture", keyPath: \.texture, range: 0...1, defaultValue: 0)
+                        maskAdjustmentControl("Subject clarity", keyPath: \.clarity, range: 0...1, defaultValue: 0)
+                        HStack {
+                            Button("Paint mask") { subjectMaskBrushMode = true; subjectMaskBrushIncludes = true; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
+                            Button("Erase mask") { subjectMaskBrushMode = true; subjectMaskBrushIncludes = false; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
+                        }
+                        control("Mask brush size", value: $subjectMaskBrushDiameter, range: 0.01...0.3, defaultValue: 0.08)
+                        if subjectMaskBrushMode { Button("Done correcting mask") { subjectMaskBrushMode = false } }
+                        Button("Remove subject mask") { recipe.subjectMask = nil; subjectMaskBrushMode = false }
+                    }
+                    if recipe.eyeRegions.isEmpty { Button("Paint eye area") { eyeBrushMode = true; subjectMaskBrushMode = false; retouchMode = nil; maskMode = nil } }
+                    else {
+                        control("Eye Light", value: $recipe.eyeLight, range: 0...0.25, defaultValue: 0)
+                        control("Eye clarity", value: $recipe.eyeClarity, range: 0...1, defaultValue: 0)
+                        Button("Clear eye regions") { recipe.eyeRegions = []; recipe.eyeLight = 0; recipe.eyeClarity = 0 }
+                    }
+                    if eyeBrushMode { Text("Drag around each eye; Eye Light starts off.").font(.caption).foregroundStyle(.secondary); Button("Cancel eye brush") { eyeBrushMode = false } }
                     Divider()
                     Text("Local lighting").font(.headline)
                     control("Corners", value: $recipe.cornerExposure, range: -1...1, defaultValue: 0)
@@ -1867,6 +1911,41 @@ private struct DevelopView: View {
         suggestion.applying(to: &base, strength: hazeCastStrength)
         recipe = base
         showOriginal = false
+    }
+
+    private func detectSubjectMask() {
+        guard !subjectMaskWorking else { return }
+        subjectMaskWorking = true; subjectMaskMessage = ""
+        let requestID = asset.id, url = asset.sourceURL, bookmark = asset.bookmark
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<SubjectVisionResult, Error> in
+                var stale = false
+                let resolved = bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? url
+                let access = resolved.startAccessingSecurityScopedResource()
+                defer { if access { resolved.stopAccessingSecurityScopedResource() } }
+                do {
+                    let neutral = try PhotoRenderer.render(url: resolved, recipe: EditRecipe(), maximumDimension: 1600)
+                    return .success(try SubjectVision.detect(in: neutral))
+                } catch { return .failure(error) }
+            }.value
+            subjectMaskWorking = false
+            guard asset.id == requestID else { return }
+            switch result {
+            case .success(let detected):
+                recipe.subjectMask = detected.mask; recipe.eyeRegions = detected.animalEyeRegions
+                recipe.eyeLight = 0; recipe.eyeClarity = 0
+                subjectMaskMessage = detected.animalEyeRegions.isEmpty ? "Subject mask ready. Animal eyes were not returned; use Paint eye area." : "Subject mask ready. Detected animal eye regions; Eye Light is off."
+                showOriginal = false
+            case .failure(let error): subjectMaskMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func maskAdjustmentControl(_ title: String, keyPath: WritableKeyPath<SubjectMaskAdjustment, Double>, range: ClosedRange<Double>, defaultValue: Double) -> some View {
+        control(title, value: Binding(get: { recipe.subjectMask?[keyPath: keyPath] ?? defaultValue }, set: { value in
+            guard var adjustment = recipe.subjectMask else { return }
+            adjustment[keyPath: keyPath] = value; recipe.subjectMask = adjustment
+        }), range: range, defaultValue: defaultValue)
     }
 
     private func applyLook(_ look: String) {
