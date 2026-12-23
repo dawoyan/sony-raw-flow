@@ -1807,7 +1807,7 @@ private struct DevelopView: View {
     }
 
     @MainActor private func autoBeautify() {
-        DebugLog.record("Auto Beautify: \(asset.filename)")
+        DebugLog.record("Auto correction: \(asset.filename)")
         let assetID = asset.id
         let url = asset.sourceURL, bookmark = asset.bookmark
         beautifying = true
@@ -1815,25 +1815,48 @@ private struct DevelopView: View {
         Task {
             defer { beautifying = false }
             do {
-                let suggestion = try await Task.detached(priority: .userInitiated) { try BeautifyAnalyzer.suggest(url: url, bookmark: bookmark) }.value
+                let analysis = try await Task.detached(priority: .userInitiated) { () -> (suggestion: HazeCastSuggestion?, decoderUnavailable: Bool) in
+                    var stale = false
+                    let resolved = bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? url
+                    let access = resolved.startAccessingSecurityScopedResource()
+                    defer { if access { resolved.stopAccessingSecurityScopedResource() } }
+                    if resolved.pathExtension.lowercased() == "arw" {
+                        let plain = try PhotoRenderer.renderPlainRAWWithReport(url: resolved, maximumDimension: 1200)
+                        guard !plain.backend.contains("Embedded camera preview") else { return (nil, true) }
+                        return (HazeCastAnalyzer.estimate(plain.image), false)
+                    }
+                    let neutral = try PhotoRenderer.render(url: resolved, recipe: EditRecipe(), maximumDimension: 1200)
+                    return (HazeCastAnalyzer.estimate(neutral), false)
+                }.value
                 guard asset.id == assetID else { return }
+                let suggestion = analysis.suggestion
+                guard let suggestion, !suggestion.skipped, suggestion.confidence >= 0.62 else {
+                    beautifyMessage = analysis.decoderUnavailable
+                        ? "No correction needed. RAW decoder unavailable; kept the camera preview unchanged."
+                        : "No correction needed. The photo has no reliable neutral or black reference."
+                    beforeBeautify = nil
+                    return
+                }
+                let effect = max(abs(suggestion.blackOffsetsLinear.0), abs(suggestion.blackOffsetsLinear.1), abs(suggestion.blackOffsetsLinear.2),
+                                 abs(suggestion.whiteBalanceGains.0 - 1), abs(suggestion.whiteBalanceGains.1 - 1), abs(suggestion.whiteBalanceGains.2 - 1))
+                guard effect >= 0.008 else {
+                    beautifyMessage = "No correction needed. The measured tone and color are already close to neutral."
+                    beforeBeautify = nil
+                    return
+                }
                 beforeBeautify = recipe
                 processedBeforeBeautify = asset.processed == true
                 asset.processed = true
                 var updated = recipe
-                updated.faceRegions = suggestion.faces
-                updated.eyeRegions = suggestion.eyes
-                if !suggestion.faces.isEmpty { updated.faceSmoothing = min(0.6, updated.faceSmoothing + 0.32) }
-                if !suggestion.faces.isEmpty { updated.faceBrightness = min(0.8, updated.faceBrightness + 0.18) }
-                if !suggestion.eyes.isEmpty { updated.eyeClarity = min(1, updated.eyeClarity + 0.3) }
-                updated.exposure = min(4, updated.exposure + (suggestion.isNature ? 0.3 : 0.18))
-                updated.shadows = min(1, updated.shadows + (suggestion.isNature ? 0.28 : 0.18))
-                updated.vibrance = min(1, updated.vibrance + (suggestion.isNature ? 0.35 : 0.15))
-                updated.noiseReduction = min(1, updated.noiseReduction + 0.5)
+                updated.blackPointRed = suggestion.blackOffsetsLinear.0
+                updated.blackPointGreen = suggestion.blackOffsetsLinear.1
+                updated.blackPointBlue = suggestion.blackOffsetsLinear.2
+                updated.whiteBalanceRed = suggestion.whiteBalanceGains.0
+                updated.whiteBalanceGreen = suggestion.whiteBalanceGains.1
+                updated.whiteBalanceBlue = suggestion.whiteBalanceGains.2
                 showOriginal = false
                 recipe = updated
-                let faces = suggestion.faces.count
-                beautifyMessage = "Noise reduced; \(faces) face\(faces == 1 ? "" : "s") detected\(suggestion.isNature ? "; nature colors brightened" : ""). Adjust sliders or undo."
+                beautifyMessage = suggestion.reason
             } catch {
                 guard asset.id == assetID else { return }
                 beautifyMessage = "Could not process this photo."
