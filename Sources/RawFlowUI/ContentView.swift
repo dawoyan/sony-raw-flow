@@ -1552,6 +1552,7 @@ private struct DevelopView: View {
                         Button("iPhone") { applyLook("iPhone") }
                         Button("Pixel") { applyLook("Pixel") }
                         Button("Sony") { applyLook("Sony") }
+                        Button("Snow Portrait") { applyLook("Snow Portrait") }
                     }
                     Text("Creative interpretations, not official camera profiles.").font(.caption).foregroundStyle(.secondary)
                     Text("Applying a look replaces current adjustments.").font(.caption).foregroundStyle(.secondary)
@@ -2001,6 +2002,7 @@ private struct DevelopView: View {
         case "iPhone": next.contrast = 1.06; next.shadows = 0.18; next.vibrance = 0.16; next.temperature = 120
         case "Pixel": next.contrast = 1.12; next.highlights = 0.16; next.shadows = 0.2; next.vibrance = 0.1
         case "Sony": next.contrast = 1.05; next.vibrance = 0.1; next.saturation = 1.04; next.temperature = 80
+        case "Snow Portrait": next.contrast = 1.06; next.highlights = 0.22; next.hueSaturation[5] = -0.12; next.hueSaturation[6] = -0.10
         default: break
         }
         recipe = next
