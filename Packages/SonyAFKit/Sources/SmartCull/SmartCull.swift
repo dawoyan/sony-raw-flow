@@ -31,11 +31,6 @@ public enum FocusRegionSelector {
 public enum CullReason: String, CaseIterable, Sendable { case focusOnBackground, afMissedSubject, eyeSoft, uncertainFocusPoint, noReliableRegion }
 /// AF-derived decisions intentionally cannot express Reject.
 public enum AFDecision: Sendable { case noSuggestion, review([CullReason]) }
-public struct CullThresholds: Sendable {
-    /// Provisional Laplacian variance on 8-bit luminance. Not calibrated on photos.
-    public var sharpness: Double = 35
-    public init() {}
-}
 public enum CullDecision {
     public static func evaluate(selection: RegionSelection, sonyConfidence: AFConfidence?, focusOffFace: Bool, hasFace: Bool, focusSharpness: Double?, faceSharpness: Double?, eyeSharpness: Double?, thresholds: CullThresholds = CullThresholds()) -> AFDecision {
         var reasons: [CullReason] = []

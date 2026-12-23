@@ -762,6 +762,7 @@ private struct LargePreview: View {
     let item: PreviewItem
     let onDevelop: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var context
     @State private var image: NSImage?
     @State private var loaded = false
     @State private var af: SonyAFResult?
@@ -809,10 +810,16 @@ private struct LargePreview: View {
                 if let diagnostics = focusDiagnostics {
                     HStack {
                         Text("Region: \(diagnostics.selection.primary.source.rawValue)")
-                        if let score = diagnostics.sharpness { Text("Full-resolution sharpness: \(score, specifier: "%.1f")") }
+                        if let score = diagnostics.sharpness { Text("Region: \(score, specifier: "%.1f")") }
+                        if let score = diagnostics.eyeSharpness { Text("Eye: \(score, specifier: "%.1f")") }
+                        if let score = diagnostics.faceSharpness { Text("Face: \(score, specifier: "%.1f")") }
                         if case .review(let reasons) = diagnostics.decision, !dismissedFocusReview {
                             Text("Review: \(reasons.map(\.rawValue).joined(separator: ", "))")
                             Button("Dismiss") { dismissedFocusReview = true }
+                            if item.assetID != nil {
+                                Button("Keep") { overrideFocusDecision(.picked) }
+                                Button("Reject") { overrideFocusDecision(.rejected) }
+                            }
                         }
                         Spacer()
                     }.font(.caption)
@@ -847,6 +854,15 @@ private struct LargePreview: View {
                 focusDiagnostics = diagnostics
             }
         }
+    }
+    private func overrideFocusDecision(_ flag: PickFlag) {
+        guard let id = item.assetID else { return }
+        var descriptor = FetchDescriptor<CatalogAsset>(predicate: #Predicate { $0.id == id })
+        descriptor.fetchLimit = 1
+        guard let asset = try? context.fetch(descriptor).first else { return }
+        asset.flag = flag.rawValue; asset.cullReviewed = true
+        do { try context.save(); dismissedFocusReview = true }
+        catch { context.rollback(); DebugLog.lastError = "Could not save review decision: \(error.localizedDescription)" }
     }
     private var focusOutsideCrop: Bool {
         guard let af, let point = af.info.focusPoint, point.rawValues.count >= 2,
@@ -924,6 +940,8 @@ private func loadAFPreview(_ item: PreviewItem) -> (SonyAFResult, FocusImageAnal
 private struct FocusDiagnostics {
     let selection: RegionSelection
     let sharpness: Double?
+    let eyeSharpness: Double?
+    let faceSharpness: Double?
     let decision: AFDecision
 }
 private func analyzeFullResolutionFocus(_ image: NSImage, af: SonyAFResult, analysis: FocusImageAnalysis?) -> FocusDiagnostics? {
@@ -949,7 +967,7 @@ private func analyzeFullResolutionFocus(_ image: NSImage, af: SonyAFResult, anal
     let eye = selection.nearbyEye.flatMap { sharpness($0.rect) }
     let face = faces.first.flatMap(sharpness)
     let decision = CullDecision.evaluate(selection: selection, sonyConfidence: af.info.focusPoint?.confidence, focusOffFace: analysis?.relationship == .focusOffFace, hasFace: !faces.isEmpty, focusSharpness: primary, faceSharpness: face, eyeSharpness: eye)
-    return FocusDiagnostics(selection: selection, sharpness: primary, decision: decision)
+    return FocusDiagnostics(selection: selection, sharpness: primary, eyeSharpness: eye, faceSharpness: face, decision: decision)
 }
 
 private func cancellablePreviewWork<T>(_ work: @escaping @Sendable () -> T) async -> T {
