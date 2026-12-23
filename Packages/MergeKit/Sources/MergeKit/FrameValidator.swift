@@ -27,6 +27,18 @@ public struct ValidationResult: Sendable {
 }
 
 public enum FrameValidator {
+    /// Clean Burst requires all three exposure settings to be present and equal.
+    public static func validateSameExposure(_ frames: [FrameMetadata]) -> ValidationResult {
+        let base = validate(frames)
+        var errors = base.errors
+        for (label, values) in [("Exposure time", frames.map(\.exposureTime)), ("Aperture", frames.map(\.aperture)), ("ISO", frames.map(\.iso))] {
+            let valid = values.compactMap { $0 }.filter { $0.isFinite && $0 > 0 }
+            if valid.count != frames.count || valid.isEmpty { errors.append("Missing \(label).") }
+            else if let low = valid.min(), let high = valid.max(), high / low > 1.01 { errors.append("\(label) differs.") }
+        }
+        return ValidationResult(errors: Array(Set(errors)).sorted(), warnings: base.warnings)
+    }
+
     public static func validate(_ frames: [FrameMetadata]) -> ValidationResult {
         guard frames.count >= 2 else { return ValidationResult(errors: ["Select at least two frames."], warnings: []) }
         var errors: [String] = [], warnings: [String] = []

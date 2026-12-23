@@ -34,4 +34,29 @@ final class RGBBurstTests: XCTestCase {
         XCTAssertThrowsError(try NoiseModel(readNoise: 0, shotNoise: -1))
     }
 
+    func testRGBIndependentNoiseFallsNearSquareRootN() throws {
+        var state: UInt64 = 1123
+        func uniform() -> Double { state = state &* 6364136223846793005 &+ 1; return (Double(state >> 11) + 1) / (Double(UInt64(1) << 53) + 1) }
+        func normal() -> Float { Float(sqrt(-2*log(uniform()))*cos(2*Double.pi*uniform())) }
+        let w = 64, h = 64, sigma: Float = 0.02
+        let frames = try (0..<4).map { _ in try RGBFrame(width: w, height: h, pixels: (0..<(w*h*3)).map { _ in 0.5+sigma*normal() }) }
+        let result = try RGBMerger.merge(frames, translations: Array(repeating: .init(x: 0, y: 0), count: 4), noiseSigma: sigma)
+        func rms(_ pixels: [Float]) -> Double { sqrt(pixels.reduce(0.0) { $0 + pow(Double($1)-0.5, 2) } / Double(pixels.count)) }
+        XCTAssertEqual(rms(result.frame.pixels)/rms(frames[0].pixels), 0.5, accuracy: 0.075)
+    }
+    func testMismatchedRGBFramesFail() throws {
+        let a = try RGBFrame(width: 2, height: 1, pixels: Array(repeating: 0.5, count: 6))
+        let b = try RGBFrame(width: 1, height: 1, pixels: Array(repeating: 0.5, count: 3))
+        XCTAssertThrowsError(try RGBMerger.merge([a,b], translations: [.init(x: 0,y: 0), .init(x: 0,y: 0)], noiseSigma: 0.01))
+    }
+
+    func testSameExposureValidationBlocksDifferences() {
+        func metadata(_ exposure: Double?) -> FrameMetadata {
+            FrameMetadata(camera: "A", lens: "L", focalLength: 50, aperture: 2.8, focusDistance: nil, exposureTime: exposure, iso: 100, width: 100, height: 100)
+        }
+        XCTAssertTrue(FrameValidator.validateSameExposure([metadata(0.01), metadata(0.01)]).canMerge)
+        XCTAssertFalse(FrameValidator.validateSameExposure([metadata(0.01), metadata(0.02)]).canMerge)
+        XCTAssertFalse(FrameValidator.validateSameExposure([metadata(0.01), metadata(nil)]).canMerge)
+    }
+
 }
