@@ -85,6 +85,14 @@ Run its tests with `swift test --package-path Packages/MergeKit`.
 
 The separate `Packages/SonyAFKit` package reads a limited set of plainly stored Sony MakerNote and EXIF tags using bounded file reads. It skips the excluded MakerNote blocks, reports HEIF as unsupported, and leaves Eye AF status unknown. The Library's large photo preview can show an orange focus rectangle and Vision-detected face boxes; press F to toggle the overlay. A dashed focus rectangle means the camera-reported location could be its default center. Face and eye information is labeled as image analysis, not Eye AF. Metadata and image analysis are local and do not write to the source.
 
-All Sony models and the assumption that focus coordinates are unrotated are **unverified**: there are no real camera fixtures in this project. The overlay has not been checked against a rotated or cropped photograph. The reader can return partial results for missing, unsupported, or malformed metadata. Vision uses an embedded preview when available; it can fail or misidentify subjects, and sharpness numbers are not calibrated. Focus-region scoring, automatic Review reasons, a true 100% focus-point zoom, crop/rotation integration in the preview, and an ExifTool comparison are not implemented. The existing culling logic remains unchanged.
+All Sony models and the assumption that focus coordinates are unrotated are **unverified**: there are no real camera fixtures in this project. The overlay has not been checked against a rotated or cropped photograph. The reader can return partial results for missing, unsupported, or malformed metadata. Vision uses an embedded preview when available; it can fail or misidentify subjects, and sharpness numbers are not calibrated. The preview now offers experimental full-resolution focus zoom, crop, rotation and straighten, along with review-only focus diagnostics. These are not yet validated in a running UI or against real files. The preview dismissal is not persisted to the catalog, and the main batch culling logic remains unchanged. The validator does not yet perform an ExifTool comparison.
 
 To try your ARW, import it into RawFlow and double-click its thumbnail. Inspect the focus rectangle and the AF information below the photo; compare it with the focus location shown by your camera or an independent tool. A missing rectangle means the required plain tags were not found. Keep a copy of any file you want to use as a repeatable fixture in `Fixtures/`; that directory is excluded from Git. Run synthetic tests with `swift test --package-path Packages/SonyAFKit`.
+
+The experimental coordinate report tool can be run with:
+
+```sh
+swift run --package-path Packages/SonyAFKit sonyaf-validate /path/to/photos --output /path/to/new-empty-report
+```
+
+It writes local overlay images for both coordinate assumptions, per-file JSON and an HTML index. It does not currently generate `comparison.csv`; a report does not establish that either assumption or any camera model is correct.
