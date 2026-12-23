@@ -1539,10 +1539,32 @@ private struct DevelopView: View {
                     control("Contrast", value: $recipe.contrast, range: 0.7...1.3, defaultValue: 1)
                     control("Highlights", value: Binding(get: { -recipe.highlights }, set: { recipe.highlights = -$0 }), range: -0.75...0.75, defaultValue: 0)
                     control("Shadows", value: $recipe.shadows, range: -0.75...0.75, defaultValue: 0)
+                    control("Whites", value: $recipe.whites, range: -1...1, defaultValue: 0)
+                    control("Blacks", value: $recipe.blacks, range: -1...1, defaultValue: 0)
+                    control("Midtones", value: $recipe.midtones, range: -1...1, defaultValue: 0)
+                    control("Dehaze", value: $recipe.dehaze, range: -1...1, defaultValue: 0)
+                    control("Red black point", value: $recipe.blackPointRed, range: -0.08...0.08, defaultValue: 0)
+                    control("Green black point", value: $recipe.blackPointGreen, range: -0.08...0.08, defaultValue: 0)
+                    control("Blue black point", value: $recipe.blackPointBlue, range: -0.08...0.08, defaultValue: 0)
                     control("Warmth", value: $recipe.temperature, range: -1200...1200, defaultValue: 0)
                     control("Tint", value: $recipe.tint, range: -60...60, defaultValue: 0)
                     control("Vibrance", value: $recipe.vibrance, range: -0.6...0.6, defaultValue: 0)
                     control("Saturation", value: $recipe.saturation, range: 0...1.5, defaultValue: 1)
+                    control("Red white balance", value: $recipe.whiteBalanceRed, range: 0.75...1.25, defaultValue: 1)
+                    control("Green white balance", value: $recipe.whiteBalanceGreen, range: 0.75...1.25, defaultValue: 1)
+                    control("Blue white balance", value: $recipe.whiteBalanceBlue, range: 0.75...1.25, defaultValue: 1)
+                    ForEach(0..<8, id: \.self) { index in
+                        control(["Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Purple", "Magenta"][index] + " saturation", value: Binding(get: { recipe.hueSaturation[index] }, set: { value in
+                            var values = recipe.hueSaturation; values[index] = value; recipe.hueSaturation = values
+                        }), range: -1...1, defaultValue: 0)
+                    }
+                    if recipe.toneCurve.isEmpty {
+                        Button("Add tone curve point") { recipe.toneCurve = [ToneCurvePoint(input: 0.5, output: 0.5)] }
+                    } else {
+                        control("Curve input", value: Binding(get: { recipe.toneCurve[0].input }, set: { recipe.toneCurve[0].input = $0 }), range: 0.05...0.95, defaultValue: 0.5)
+                        control("Curve output", value: Binding(get: { recipe.toneCurve[0].output }, set: { recipe.toneCurve[0].output = $0 }), range: 0...1, defaultValue: 0.5)
+                        Button("Reset tone curve") { recipe.toneCurve = [] }
+                    }
                     Divider()
                     Text("Local lighting").font(.headline)
                     control("Corners", value: $recipe.cornerExposure, range: -1...1, defaultValue: 0)

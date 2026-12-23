@@ -60,8 +60,9 @@ public enum PhotoRenderer {
         let exposure = CIFilter.exposureAdjust()
         exposure.inputImage = proxy
         exposure.ev = rawExposureApplied ? 0 : Float(recipe.exposure)
+        let colorAdjusted = try ColorRecipeAdjustment.apply(exposure.outputImage ?? proxy, recipe: recipe)
         let color = CIFilter.colorControls()
-        color.inputImage = exposure.outputImage
+        color.inputImage = colorAdjusted
         color.contrast = Float(recipe.contrast)
         color.saturation = Float(recipe.saturation)
         guard var output = color.outputImage else { throw RenderError.cannotRender }

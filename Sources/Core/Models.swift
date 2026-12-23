@@ -23,6 +23,12 @@ public struct MaskPoint: Codable, Hashable, Sendable {
     public var y: Double
     public init(x: Double, y: Double) { self.x = x; self.y = y }
 }
+
+public struct ToneCurvePoint: Codable, Hashable, Sendable {
+    public var input: Double
+    public var output: Double
+    public init(input: Double, output: Double) { self.input = input; self.output = output }
+}
 public enum MaskShape: String, Codable, Hashable, Sendable, CaseIterable {
     case oval, rectangle, brush
 }
@@ -55,6 +61,18 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     public var exposure: Double
     public var contrast: Double
     public var saturation: Double
+    public var whites: Double = 0
+    public var blacks: Double = 0
+    public var midtones: Double = 0
+    public var blackPointRed: Double = 0
+    public var blackPointGreen: Double = 0
+    public var blackPointBlue: Double = 0
+    public var whiteBalanceRed: Double = 1
+    public var whiteBalanceGreen: Double = 1
+    public var whiteBalanceBlue: Double = 1
+    public var dehaze: Double = 0
+    public var hueSaturation: [Double] = Array(repeating: 0, count: 8)
+    public var toneCurve: [ToneCurvePoint] = []
 
     public var highlights: Double = 0
     public var shadows: Double = 0
@@ -84,7 +102,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, exposure, contrast, saturation, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, cornerExposure, localExposure, maskFeather, lightingMask, retouchStrokes
+        case version, exposure, contrast, saturation, whites, blacks, midtones, blackPointRed, blackPointGreen, blackPointBlue, whiteBalanceRed, whiteBalanceGreen, whiteBalanceBlue, dehaze, hueSaturation, toneCurve, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, cornerExposure, localExposure, maskFeather, lightingMask, retouchStrokes
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -92,6 +110,19 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         exposure = try c.decodeIfPresent(Double.self, forKey: .exposure) ?? 0
         contrast = try c.decodeIfPresent(Double.self, forKey: .contrast) ?? 1
         saturation = try c.decodeIfPresent(Double.self, forKey: .saturation) ?? 1
+        whites = try c.decodeIfPresent(Double.self, forKey: .whites) ?? 0
+        blacks = try c.decodeIfPresent(Double.self, forKey: .blacks) ?? 0
+        midtones = try c.decodeIfPresent(Double.self, forKey: .midtones) ?? 0
+        blackPointRed = try c.decodeIfPresent(Double.self, forKey: .blackPointRed) ?? 0
+        blackPointGreen = try c.decodeIfPresent(Double.self, forKey: .blackPointGreen) ?? 0
+        blackPointBlue = try c.decodeIfPresent(Double.self, forKey: .blackPointBlue) ?? 0
+        whiteBalanceRed = try c.decodeIfPresent(Double.self, forKey: .whiteBalanceRed) ?? 1
+        whiteBalanceGreen = try c.decodeIfPresent(Double.self, forKey: .whiteBalanceGreen) ?? 1
+        whiteBalanceBlue = try c.decodeIfPresent(Double.self, forKey: .whiteBalanceBlue) ?? 1
+        dehaze = try c.decodeIfPresent(Double.self, forKey: .dehaze) ?? 0
+        let hue = try c.decodeIfPresent([Double].self, forKey: .hueSaturation) ?? []
+        hueSaturation = Array((hue + Array(repeating: 0, count: 8)).prefix(8))
+        toneCurve = try c.decodeIfPresent([ToneCurvePoint].self, forKey: .toneCurve) ?? []
         highlights = try c.decodeIfPresent(Double.self, forKey: .highlights) ?? 0
         shadows = try c.decodeIfPresent(Double.self, forKey: .shadows) ?? 0
         temperature = try c.decodeIfPresent(Double.self, forKey: .temperature) ?? 0
