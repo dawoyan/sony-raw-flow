@@ -2,6 +2,7 @@ import Foundation
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import CoreGraphics
+import ImageIO
 import Metal
 import Core
 
@@ -26,26 +27,82 @@ public enum PhotoRenderer {
 
     private static let softwareContext = CIContext(options: [.useSoftwareRenderer: true, .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!, .outputColorSpace: outputColorSpace])
 
+    /// `maximumDimension` limits the long edge after cropping.
     public static func render(url: URL, recipe: EditRecipe, maximumDimension: CGFloat = 1600) throws -> CGImage {
+        if recipe.isUnedited {
+            if url.pathExtension.lowercased() == "arw" {
+                return try renderPlainRAW(url: url, maximumDimension: maximumDimension, decoderVersion: recipe.rawDecoderVersion)
+            }
+            if let original = renderOriginalRaster(url: url, maximumDimension: maximumDimension) { return original }
+        }
+        return try CropRenderer.apply(renderUncropped(url: url, recipe: recipe, maximumDimension: maximumDimension), recipe: recipe)
+    }
+
+    /// Plain system RAW rendering, with all per-file CIRAWFilter defaults intact.
+    /// The only explicit conversion is the final conversion to the app output profile.
+    public static func renderPlainRAW(url: URL, maximumDimension: CGFloat = .greatestFiniteMagnitude, decoderVersion: String? = nil) throws -> CGImage {
+        guard url.pathExtension.lowercased() == "arw", let raw = CIRAWFilter(imageURL: url) else { throw RenderError.cannotDecode }
+        applyDecoderVersion(decoderVersion, to: raw)
+        let output = try rawOutput(raw)
+        let extent = output.extent.integral
+        guard !extent.isEmpty else { throw RenderError.cannotDecode }
+        let scale = min(1, maximumDimension / max(extent.width, extent.height))
+        let scaled = scale < 1 ? output.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : output
+        guard let image = context.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: outputColorSpace)
+                ?? softwareContext.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: outputColorSpace) else { throw RenderError.cannotRender }
+        return image
+    }
+
+    private static func renderOriginalRaster(url: URL, maximumDimension: CGFloat) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) > 0 else { return nil }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+        let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue ?? maximumDimension
+        let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? maximumDimension
+        let limit = maximumDimension.isFinite ? max(1, Int(min(maximumDimension, max(width, height)))) : max(1, Int(max(width, height)))
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: limit,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary)
+    }
+
+    private static func applyDecoderVersion(_ version: String?, to raw: CIRAWFilter) {
+        guard let version else { return }
+        let selected: CIRAWDecoderVersion?
+        switch version {
+        case "7": selected = .version7
+        case "8": selected = .version8
+        case "9":
+            if #available(macOS 27, *) { selected = .version9 } else { selected = nil }
+        default: selected = nil
+        }
+        if let selected, raw.supportedDecoderVersions.contains(selected) { raw.decoderVersion = selected }
+    }
+
+    private static func rawOutput(_ raw: CIRAWFilter) throws -> CIImage {
+        guard let output = raw.outputImage else { throw RenderError.cannotDecode }
+        return output
+    }
+
+    private static func renderUncropped(url: URL, recipe: EditRecipe, maximumDimension: CGFloat) throws -> CGImage {
         let image: CIImage
-        var rawExposureApplied = false
+        // RAW exposure works best before the tone curve; the rest is applied as plain gain.
+        var appliedExposure = 0.0
         if url.pathExtension.lowercased() == "arw", let raw = CIRAWFilter(imageURL: url) {
-            if raw.isLensCorrectionSupported { raw.isLensCorrectionEnabled = recipe.lensCorrection }
-            // CIRAWFilter defaults to a full global tone curve and shadow lift. Keep
-            // RAW decoding neutral so RawFlow's editable recipe owns visible tone.
-            raw.boostAmount = 0
-            raw.boostShadowAmount = 1
-            if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
-            raw.exposure = Float(recipe.exposure)
-            rawExposureApplied = true
-            guard let output = raw.outputImage else { throw RenderError.cannotDecode }
-            image = output
+            applyDecoderVersion(recipe.rawDecoderVersion, to: raw)
+            if !recipe.lensCorrection && raw.isLensCorrectionSupported { raw.isLensCorrectionEnabled = false }
+            appliedExposure = max(-5, min(5, recipe.exposure))
+            raw.exposure = Float(appliedExposure)
+            image = try rawOutput(raw)
         } else if let input = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
             image = input
         } else { throw RenderError.cannotDecode }
         let extent = image.extent
         guard !extent.isEmpty, extent.width.isFinite, extent.height.isFinite else { throw RenderError.cannotDecode }
-        let scale = min(1, maximumDimension / max(extent.width, extent.height))
+        let kept = recipe.crop ?? .full
+        let scale = min(1, maximumDimension / max(1, extent.width * CGFloat(kept.width), extent.height * CGFloat(kept.height)))
         var cleaned = image
         let noiseStrength = max(0, min(1, recipe.noiseReduction))
         if noiseStrength > 0 {
@@ -57,27 +114,25 @@ public enum PhotoRenderer {
             cleaned = reduced.cropped(to: extent)
         }
         let proxy = cleaned.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let exposure = CIFilter.exposureAdjust()
-        exposure.inputImage = proxy
-        exposure.ev = rawExposureApplied ? 0 : Float(recipe.exposure)
-        let colorAdjusted = try ColorRecipeAdjustment.apply(exposure.outputImage ?? proxy, recipe: recipe)
-        let color = CIFilter.colorControls()
-        color.inputImage = colorAdjusted
-        color.contrast = Float(recipe.contrast)
-        color.saturation = Float(recipe.saturation)
-        guard var output = color.outputImage else { throw RenderError.cannotRender }
+        let exposed = try ToneAdjustment.expose(proxy, stops: recipe.exposure, applied: appliedExposure)
+        // Version-1 recipes store highlight reduction as a positive number.
+        // The UI displays its inverse so moving right always brightens highlights.
+        let toned = try ToneAdjustment.apply(exposed, highlights: -recipe.highlights, shadows: recipe.shadows)
+        let colorAdjusted = try ColorRecipeAdjustment.apply(toned, recipe: recipe)
+        var output = colorAdjusted
+        if recipe.contrast != 1 || recipe.saturation != 1 {
+            let color = CIFilter.colorControls()
+            color.inputImage = output
+            color.contrast = Float(recipe.contrast)
+            color.saturation = Float(recipe.saturation)
+            // Contrast can push dark tones below zero, which later steps would turn into odd colors.
+            let floor = CIFilter.colorClamp(); floor.inputImage = color.outputImage
+            floor.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0); floor.maxComponents = CIVector(x: 64, y: 64, z: 64, w: 1)
+            guard let clamped = floor.outputImage else { throw RenderError.cannotRender }
+            output = clamped
+        }
         if recipe.fringeReduction > 0 {
             output = try reduceColorFringing(output, strength: recipe.fringeReduction)
-        }
-        // Version-1 recipes stored highlight reduction as a positive number.
-        // The UI displays its inverse so moving right always brightens highlights.
-        if recipe.highlights != 0 || recipe.shadows != 0 {
-            let coefficients = tonalCoefficients(highlight: -recipe.highlights, shadow: recipe.shadows)
-            let curve = CIFilter.colorPolynomial()
-            curve.inputImage = output
-            let vector = CIVector(x: coefficients[0], y: coefficients[1], z: coefficients[2], w: coefficients[3])
-            curve.redCoefficients = vector; curve.greenCoefficients = vector; curve.blueCoefficients = vector
-            guard let adjusted = curve.outputImage else { throw RenderError.cannotRender }; output = adjusted
         }
         if recipe.temperature != 0 || recipe.tint != 0 {
             let filter = CIFilter.temperatureAndTint()
@@ -172,7 +227,7 @@ public enum PhotoRenderer {
                     guard FileManager.default.isReadableFile(atPath: resolved.path) else { throw RetouchError.donorUnavailable }
                     var donorRecipe = recipe
                     donorRecipe.retouchStrokes = []; donorRecipe.faceRegions = []; donorRecipe.eyeRegions = []; donorRecipe.lightingMask = nil
-                    let donorImage = try render(url: resolved, recipe: donorRecipe, maximumDimension: maximumDimension)
+                    let donorImage = try renderUncropped(url: resolved, recipe: donorRecipe, maximumDimension: maximumDimension)
                     let baseAspect = Double(result.width)/Double(result.height), donorAspect = Double(donorImage.width)/Double(donorImage.height)
                     guard abs(baseAspect/donorAspect - 1) < 0.01 else { throw RetouchError.donorSizeMismatch }
                     let prepared = try RetouchBitmap.pixels(donorImage, width: result.width, height: result.height, colorSpace: retouchColorSpace)
@@ -183,12 +238,6 @@ public enum PhotoRenderer {
         }
         return try RetouchBitmap.image(pixels, colorSpace: retouchColorSpace)
     }
-    /// Positive values brighten their tonal range; negative values darken it.
-    static func tonalCoefficients(highlight: Double, shadow: Double) -> [CGFloat] {
-        let h = max(-1, min(1, highlight)), s = max(-1, min(1, shadow))
-        return [0, 1 + s, h - 2 * s, -h + s].map { CGFloat($0) }
-    }
-
     private static func exposureBlend(_ image: CIImage, mask: CIImage, ev: Double) throws -> CIImage {
         let filter = CIFilter.exposureAdjust(); filter.inputImage = image; filter.ev = Float(max(-3, min(3, ev)))
         let blend = CIFilter.blendWithMask(); blend.inputImage = filter.outputImage; blend.backgroundImage = image; blend.maskImage = mask
