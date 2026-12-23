@@ -142,7 +142,32 @@ public enum PhotoRenderer {
             guard let adjusted = filter.outputImage else { throw RenderError.cannotRender }; output = adjusted
         }
         guard let result = context.createCGImage(output, from: output.extent) ?? softwareContext.createCGImage(output, from: output.extent) else { throw RenderError.cannotRender }
-        return result
+        guard !recipe.retouchStrokes.isEmpty else { return result }
+        var pixels = try RetouchBitmap.pixels(result)
+        var donors: [URL: RetouchPixels] = [:]
+        for stroke in recipe.retouchStrokes {
+            try Task.checkCancellation()
+            var donorPixels: RetouchPixels?
+            if let donorURL = stroke.donorURL {
+                if let cached = donors[donorURL] { donorPixels = cached }
+                else {
+                    var stale = false
+                    let resolved = stroke.donorBookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? donorURL
+                    let access = resolved.startAccessingSecurityScopedResource()
+                    defer { if access { resolved.stopAccessingSecurityScopedResource() } }
+                    guard FileManager.default.isReadableFile(atPath: resolved.path) else { throw RetouchError.donorUnavailable }
+                    var donorRecipe = recipe
+                    donorRecipe.retouchStrokes = []; donorRecipe.faceRegions = []; donorRecipe.eyeRegions = []; donorRecipe.lightingMask = nil
+                    let donorImage = try render(url: resolved, recipe: donorRecipe, maximumDimension: maximumDimension)
+                    let baseAspect = Double(result.width)/Double(result.height), donorAspect = Double(donorImage.width)/Double(donorImage.height)
+                    guard abs(baseAspect/donorAspect - 1) < 0.01 else { throw RetouchError.donorSizeMismatch }
+                    let prepared = try RetouchBitmap.pixels(donorImage, width: result.width, height: result.height)
+                    donors[donorURL] = prepared; donorPixels = prepared
+                }
+            }
+            pixels = try RetouchEngine.apply(stroke, to: pixels, donor: donorPixels)
+        }
+        return try RetouchBitmap.image(pixels)
     }
     /// Positive values brighten their tonal range; negative values darken it.
     static func tonalCoefficients(highlight: Double, shadow: Double) -> [CGFloat] {

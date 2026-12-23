@@ -101,6 +101,49 @@ final class CoreTests: XCTestCase {
     }
 }
 
+final class RetouchTests: XCTestCase {
+    func testRetouchRecipePersistsAndOldRecipesDefaultToNone() throws {
+        var recipe = EditRecipe()
+        let stroke = RetouchStroke(points: [MaskPoint(x: 0.5,y: 0.5)], size: 0.2, hardness: 0.8, strength: 0.6, donorURL: URL(fileURLWithPath: "/tmp/donor.arw"), donorBookmark: Data([1,2]), donorOffsetX: 0.01)
+        recipe.retouchStrokes = [stroke]
+        XCTAssertEqual(try JSONDecoder().decode(EditRecipe.self, from: JSONEncoder().encode(recipe)).retouchStrokes, [stroke])
+        XCTAssertTrue(try JSONDecoder().decode(EditRecipe.self, from: Data("{}".utf8)).retouchStrokes.isEmpty)
+    }
+    func testAutomaticHealingSamplesNearbyWithoutChangingOutside() throws {
+        let w = 31, h = 31
+        var rgba = [UInt8](repeating: 255, count: w*h*4)
+        for i in 0..<(w*h) { rgba[i*4] = 100; rgba[i*4+1] = 120; rgba[i*4+2] = 140 }
+        for y in 14...16 { for x in 14...16 { for c in 0..<3 { rgba[(y*w+x)*4+c] = 0 } } }
+        let original = try RetouchPixels(width: w,height: h,rgba: rgba)
+        let stroke = RetouchStroke(points: [MaskPoint(x: 0.5,y: 0.5)], size: 0.2, hardness: 1, strength: 1)
+        let result = try RetouchEngine.apply(stroke, to: original)
+        XCTAssertEqual(Array(result.rgba[(15*w+15)*4..<(15*w+15)*4+3]), [100,120,140])
+        XCTAssertEqual(Array(result.rgba[0..<4]), Array(original.rgba[0..<4]))
+        XCTAssertEqual(original.rgba[(15*w+15)*4], 0)
+    }
+    func testAsymmetricBitmapCoordinatesRoundTrip() throws {
+        let pixels = try RetouchPixels(width: 2, height: 2, rgba: [
+            255,0,0,255, 0,255,0,255,
+            0,0,255,255, 255,255,0,255
+        ])
+        let image = try RetouchBitmap.image(pixels)
+        let roundTrip = try RetouchBitmap.pixels(image)
+        XCTAssertEqual(roundTrip.rgba, pixels.rgba)
+    }
+
+    func testDonorReplacementAndStrength() throws {
+        let w = 20, h = 20
+        let original = try RetouchPixels(width: w,height: h,rgba: [UInt8](repeating: 20,count: w*h*4))
+        let donor = try RetouchPixels(width: w,height: h,rgba: [UInt8](repeating: 220,count: w*h*4))
+        let stroke = RetouchStroke(points: [MaskPoint(x: 0.5,y: 0.5)], size: 0.2, hardness: 1, strength: 0.5)
+        let result = try RetouchEngine.apply(stroke, to: original, donor: donor)
+        XCTAssertEqual(result.rgba[(10*w+10)*4], 120)
+        XCTAssertEqual(result.rgba[0], 20)
+        let wrong = try RetouchPixels(width: 1,height: 1,rgba: [0,0,0,255])
+        XCTAssertThrowsError(try RetouchEngine.apply(stroke, to: original, donor: wrong))
+    }
+}
+
 import ImportKit
 
 final class ImportTests: XCTestCase {

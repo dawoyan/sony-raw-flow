@@ -32,6 +32,23 @@ public struct LightingMask: Codable, Hashable, Sendable {
     public init(shape: MaskShape, points: [MaskPoint]) { self.shape = shape; self.points = points }
 }
 
+/// Brush points use normalized top-left image coordinates. The optional donor
+/// bookmark permits the renderer to revisit the selected photo on export.
+public struct RetouchStroke: Codable, Hashable, Sendable {
+    public var points: [MaskPoint]
+    public var size: Double
+    public var hardness: Double
+    public var strength: Double
+    public var donorURL: URL?
+    public var donorBookmark: Data?
+    public var donorOffsetX: Double
+    public var donorOffsetY: Double
+    public init(points: [MaskPoint], size: Double, hardness: Double, strength: Double, donorURL: URL? = nil, donorBookmark: Data? = nil, donorOffsetX: Double = 0, donorOffsetY: Double = 0) {
+        self.points = points; self.size = size; self.hardness = hardness; self.strength = strength
+        self.donorURL = donorURL; self.donorBookmark = donorBookmark; self.donorOffsetX = donorOffsetX; self.donorOffsetY = donorOffsetY
+    }
+}
+
 /// Versioned, non-destructive edit settings. The original file is never changed.
 public struct EditRecipe: Codable, Hashable, Sendable {
     public var version: Int
@@ -57,6 +74,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     public var localExposure: Double = 0
     public var maskFeather: Double = 0.25
     public var lightingMask: LightingMask?
+    public var retouchStrokes: [RetouchStroke] = []
 
     public init(version: Int = 1, exposure: Double = 0, contrast: Double = 1, saturation: Double = 1) {
         self.version = version
@@ -66,7 +84,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, exposure, contrast, saturation, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, cornerExposure, localExposure, maskFeather, lightingMask
+        case version, exposure, contrast, saturation, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, cornerExposure, localExposure, maskFeather, lightingMask, retouchStrokes
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -92,5 +110,6 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         localExposure = try c.decodeIfPresent(Double.self, forKey: .localExposure) ?? 0
         maskFeather = try c.decodeIfPresent(Double.self, forKey: .maskFeather) ?? 0.25
         lightingMask = try c.decodeIfPresent(LightingMask.self, forKey: .lightingMask)
+        retouchStrokes = try c.decodeIfPresent([RetouchStroke].self, forKey: .retouchStrokes) ?? []
     }
 }
