@@ -1,0 +1,48 @@
+import Foundation
+import ImageIO
+import Vision
+import Core
+
+public struct BeautifySuggestion: Sendable {
+    public let faces: [FaceRegion]
+    public let eyes: [FaceRegion]
+    public let isNature: Bool
+}
+
+public enum BeautifyAnalyzer {
+    /// Uses an oriented, bounded thumbnail; no photo data leaves this device.
+    public static func suggest(url: URL, bookmark: Data?) throws -> BeautifySuggestion {
+        var stale = false
+        let resolved = bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? url
+        let access = resolved.startAccessingSecurityScopedResource()
+        defer { if access { resolved.stopAccessingSecurityScopedResource() } }
+        guard let source = CGImageSourceCreateWithURL(resolved as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageIfAbsent: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 1024] as CFDictionary) else { throw CullError.unavailable }
+        let faceRequest = VNDetectFaceLandmarksRequest()
+        let classificationRequest = VNClassifyImageRequest()
+        let handler = VNImageRequestHandler(cgImage: image)
+        try handler.perform([faceRequest, classificationRequest])
+        let observations = (faceRequest.results ?? []).filter { $0.confidence >= 0.7 }
+        let faces = observations.map {
+            FaceRegion(x: Double($0.boundingBox.minX), y: Double($0.boundingBox.minY), width: Double($0.boundingBox.width), height: Double($0.boundingBox.height))
+        }
+        let eyes: [FaceRegion] = observations.flatMap { face in
+            [face.landmarks?.leftEye, face.landmarks?.rightEye].compactMap { eye in
+                guard let points = eye?.normalizedPoints, !points.isEmpty else { return nil }
+                let xs = points.map(\.x), ys = points.map(\.y)
+                guard let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() else { return nil }
+                let box = face.boundingBox
+                let width = max((maxX - minX) * box.width * 1.35, box.width * 0.04)
+                let height = max((maxY - minY) * box.height * 2.0, box.height * 0.05)
+                let cx = box.minX + (minX + maxX) * 0.5 * box.width
+                let cy = box.minY + (minY + maxY) * 0.5 * box.height
+                return FaceRegion(x: Double(cx - width / 2), y: Double(cy - height / 2), width: Double(width), height: Double(height))
+            }
+        }
+        let natureWords = ["landscape", "forest", "mountain", "waterfall", "tree", "flower", "beach", "lake", "nature", "valley", "meadow", "seascape"]
+        let nature = (classificationRequest.results ?? []).prefix(10).contains { observation in
+            observation.confidence >= 0.15 && natureWords.contains { observation.identifier.lowercased().contains($0) }
+        }
+        return BeautifySuggestion(faces: faces, eyes: eyes, isNature: nature)
+    }
+}

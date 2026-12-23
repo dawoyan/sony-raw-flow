@@ -1,0 +1,77 @@
+# RawFlow
+
+A macOS 14+ RAW photo and video workflow application. This repository is an **early scaffold**, not a usable photo manager.
+
+## Structure
+
+- `Sources/Core`: shared models and versioned edit recipes.
+- `Sources/Catalog`: SwiftData asset model and catalog container.
+- `Sources/Imaging`, `Analysis`, `ImportKit`, `ExportKit`: experimental rendering, culling, import, and export modules.
+- `Sources/RawFlowUI`, `RawFlowApp`: initial SwiftUI library screen and application entry point.
+- `Tests/CoreTests`: initial recipe and catalog tests.
+- `Fixtures`: local test media (not committed).
+
+The package has no third-party dependencies. The intended release configuration is sandboxed with user-selected file access and security-scoped bookmarks; `RawFlow.entitlements` is attached to the Xcode app target. Folder selection and bookmark creation are implemented; automatic volume discovery is not.
+
+## Development
+
+Install a current Xcode with its macOS SDK and select it using `xcode-select`. Open `Package.swift` in Xcode or run `swift test` from this directory. The initial `RawFlow.xcodeproj` defines an app target and attaches the entitlements. Signing and notarization configuration remain to be completed. `swift run RawFlow` can run the Swift package executable in a compatible development environment, but does not apply the app entitlements.
+
+## Milestone 1 status
+
+Incomplete: the package boundaries, initial catalog schema, UI shell, and entitlement file are drafted. The Swift package builds and its initial tests pass. The Xcode app target has not yet been verified: package resolution in the current sandbox cannot write Xcode’s user cache. The catalog schema is preliminary and has no migration plan. Folder-based import is in progress as described below; basic culling, editing, and export are experimental; video playback is not implemented. No RAW fixtures or performance measurements are included.
+
+Once the toolchain is available, run `swift test`, launch the app, confirm the empty library appears, and verify that a persistent catalog reopens. Do not use this scaffold for an irreplaceable catalog.
+
+## Import preview (in progress)
+
+Open the app, select **Import folder…**, choose a folder or mounted card, and wait for scanning. Select files, choose an existing destination folder for the default **Copy files** option, then click **Import selected**. Copies are streamed to a temporary file and verified with SHA-256 before being placed in the destination; existing destination names are never overwritten. Originals are not deleted. Referenced items keep a security-scoped bookmark in the catalog. A failed catalog save after copying leaves the verified copy in the destination for manual recovery.
+
+This is an early import slice, not a completed milestone. Volume discovery, incremental display while scanning, date/type/camera filters, RAW+JPEG stacks, custom naming/folders, cancellation/resume UI, video thumbnails, and large-card performance testing remain outstanding. ImageIO may generate a thumbnail when an embedded preview is unavailable. Duplicate detection currently uses filename, size, and EXIF capture time (falling back to modification time); it can produce false matches and is not content-based. Imported image previews attempt to restore security-scoped bookmarks; restoration after relaunch and actual sandboxed app behavior need end-to-end verification. No real Sony fixtures have been tested. Scanning reports directory-enumeration failures but individual unreadable file metadata may be skipped. Do not rely on this as a backup or production catalog.
+
+## Library preview
+
+Select an imported photo to rate it (1–5), flag it as picked (P) or rejected (X), or clear its flag (U). Use the filter and filename search to narrow the grid, and double-click a thumbnail to open a larger preview. Ratings and flags are stored in the catalog. The grid, shortcuts, bookmark restoration, and persistence still need hands-on testing in the signed app. Zoom/pan, compare, and auto-cull remain unimplemented.
+
+## Develop preview (experimental)
+
+Select a library image and click **Develop** (or press D). Exposure, contrast, highlights, shadows, warmth, tint, vibrance, saturation, sharpening, and lens-correction settings are saved as a catalog recipe when you click Save; Cancel discards changes. Before shows the unadjusted image. The source file is not intentionally modified. ARW uses CIRAWFilter when available; other formats use Core Image. This is an early proxy renderer, not the completed Develop milestone: crop, precise RAW white balance, noise reduction, histogram, local/portrait tools, and history are absent, and library thumbnails do not yet reflect edits. RAW behavior and performance have not been verified with Sony fixtures. The automated rendering test currently fails in the restricted test environment because Core Image returns no rendered image, including with a software fallback; it must be investigated on a normal app launch before relying on this editor.
+
+The Develop window now includes a bottom filmstrip, previous/next controls, ratings, pick/reject buttons, and a persistent **Select for export** checkbox. Edits are saved when switching photos or clicking Done. The library can filter export selections or photos rated at least 3, 4, or 5 stars. An experimental JPEG export path is available as described below. The filmstrip contains the library items visible when Develop opens. These controls and the optional catalog field still require testing against an existing persistent catalog and a signed app.
+
+Apple's Foundation Models framework may offer on-device image understanding on supported systems, but availability and OS requirements vary. This is a future enhancement, not an implemented learning feature. Any adaptive suggestions should be optional and reviewable, use locally stored user feedback, and have a non-AI fallback for macOS 14 and unsupported devices.
+
+## JPEG export (experimental)
+
+In Library, use the rating filter, click **Select visible for export**, use **Export settings…** to choose quality, long edge and metadata options, then click **Export selected…**. Individual photos can be marked in Library or Develop. Files are rendered one at a time away from the UI and written to a temporary file before being moved into place; existing destination files are only replaced when the option is enabled and confirmed. Errors are reported per file, and export selections remain selected. Video export is not supported.
+
+The user has confirmed JPEG export works on their Mac; the Core Image render test still fails in the restricted agent environment. JPEGs default to 85% quality and a 2560-pixel long edge; original dimensions and other sizes are available. Common EXIF, TIFF and IPTC metadata is retained by default; GPS and maker notes are not copied, but IPTC and other retained text can still contain location information. Original EXIF dimensions are updated and the output orientation is set to 1. Metadata preservation and color-profile/preview matching have not been verified end to end with real camera files. There is no cancellation, progress persistence, resume, watermark, or queue across relaunches. Do not use as a production export workflow until tested with real photos and output inspected.
+
+Develop includes Portrait, Landscape, and B&W creative starting looks. They replace current adjustments and are not camera-matching profiles. Lens correction is applied only when CIRAWFilter reports it is supported; other files are unaffected. The preview is downscaled before sharpening, so sharpening may not match full-resolution export. Neither the new controls nor Sony RAW lens support have been verified with camera fixtures. The existing render test fails in this environment.
+
+A disk-backed catalog test confirms ratings, export selection, and recipes survive reopening in the test environment. A separate diagnostic showed that even a plain 4×4 CIImage cannot be rendered by a software CIContext in this restricted execution environment; this does not establish whether rendering works in a normal signed app. Editing and export must be verified there before the application can be considered functional.
+
+The menu bar offers File → Import Folder and Export Selected, Library → Show Library and Develop Selected Photo, and Help → Copy Debug Info. The debug report includes system and app versions, catalog counts, and the latest session error; errors can contain filenames and paths, so review the clipboard before sharing. In Library, open **Export settings…** and enable **Replace existing JPEGs** to replace matching exported files after a confirmation. RawFlow protects paths of catalog originals, rejects ambiguous duplicate output names within one export, and writes a new temporary JPEG before atomically replacing an existing output. The selection is not a persistent export queue.
+
+## Auto-cull preview
+
+Click **Analyze photos**, then **Review suggestions**. The background pass analyzes at most a 512-pixel preview per image, one at a time. It flags mean luminance below 12/255 as very dark, shadow clipping above 55% of pixels at or below 3/255, highlight clipping above 25% at or above 252/255, and Laplacian variance below 35 as possibly soft (excluding very dark or almost-white images). Empty files and unreadable previews are also flagged; unavailable files are reported separately, not called corrupt. These thresholds are provisional, have not been calibrated on Sony fixtures, and can flag intentionally dark, bright, or low-detail images. Keep and Reject save flags; they do not delete files. Stop analysis finishes the current image and retains completed results. Rerunning retains reviewed decisions when the reason tags have not changed.
+
+This is not the complete auto-cull milestone: face/eye analysis, duplicate detection, saliency-region or ISO normalization, motion-blur classification, scoring precision, threshold controls, automatic post-import execution, bulk review and Trash/undo are not implemented. Test generated images pass, but real camera previews, large libraries, and persistent catalog migration require hands-on testing.
+
+Develop now fills the main app window; click Done to save and return to Library. The 2560-pixel export default favors smaller files, so choose Original size for full resolution. JPEGs do not embed RawFlow recipes; recipes remain in the catalog.
+
+## Auto Beautify (experimental)
+
+In Develop, **Auto Beautify** uses Apple Vision locally on an oriented thumbnail to detect faces and classify possible nature scenes. It applies a gentle shadow, vibrance and sharpening adjustment and, for detected faces, a soft elliptical face-region blur. The Face smoothing slider and Undo Auto Beautify allow adjustment and reversal. Detected regions and edits are stored in the recipe; no photo is uploaded. This is not skin segmentation or a learned personal model: smoothing can affect eyes, hair, or other details, and scene classification can be wrong. Check results before export. Face-region alignment, real Sony images, and the preview/export output have not been validated; the Core Image render test remains unavailable in the restricted environment.
+
+Develop now has a Before/After toggle (backslash), a corner exposure slider, and one local lighting mask per photo. Choose Oval, Rectangle or Brush and drag on the image; adjust Area light and Feather. Drawing another mask replaces the previous one. Masks and adjustments are stored in the recipe and applied by the same pipeline during export. This is an experimental single-mask implementation rather than Lightroom's full mask stack; preview/export alignment, RAW orientation, and rendering on real photos still need hands-on verification. The restricted agent environment cannot complete the Core Image render test. Auto Beautify now uses stronger starting values, which can be undone or changed.
+
+Export opens a thumbnail review each time. Uncheck unwanted photos before choosing a folder; cancelling keeps the existing export selection. When export starts, unchecked photos are removed from that selection. Replacement of existing JPEGs is enabled by default and confirmed before export. Catalog originals are protected.
+
+New copy imports put RAWs in a `RAW` subfolder and other imported media in `Other Originals` under the chosen destination. This does not move previously imported files; referenced imports stay where they are. The **Undeveloped RAW** filter includes RAWs whose saved recipe matches the unadjusted defaults; it excludes unreadable or unknown-version recipes. You can move one or all visible matching RAWs to Trash after a count-and-size confirmation. This moves the actual original, including files referenced on a removable drive; restoration is through Finder's Trash. Trash behavior with removable drives and security-scoped bookmarks requires hands-on testing in the signed app.
+
+The Library shows an export checkbox on each thumbnail. Export review takes a snapshot of selected assets and initializes its checkboxes from that snapshot; cancelling leaves the catalog selection unchanged. Help → Copy Debug Info includes up to 40 recent recorded actions stored in the app's local preferences across launches. It is not a complete event log and may contain filenames or error paths; review before sharing.
+
+Highlights and Shadows sliders use negative values to darken and positive values to brighten. The displayed Highlights value is the inverse of the legacy stored value. Highlights and shadows now use a consistent tonal curve in both directions, so existing tonal adjustments may look different. The curve direction is covered by numerical tests; Core Image visual output for all sliders still requires verification on a normal Mac app launch.
+

@@ -1,0 +1,226 @@
+import Foundation
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import CoreGraphics
+import Metal
+import Core
+
+public enum RenderError: LocalizedError {
+    case cannotDecode, cannotRender
+    public var errorDescription: String? {
+        switch self {
+        case .cannotDecode: return "This photo could not be decoded. Check that the drive is connected and the format is supported."
+        case .cannotRender: return "This photo could not be rendered."
+        }
+    }
+}
+
+/// Shared context avoids repeatedly creating expensive Metal resources.
+public enum PhotoRenderer {
+    private static let context: CIContext = {
+        if let device = MTLCreateSystemDefaultDevice() { return CIContext(mtlDevice: device) }
+        return CIContext()
+    }()
+
+    private static let softwareContext = CIContext(options: [.useSoftwareRenderer: true])
+
+    public static func render(url: URL, recipe: EditRecipe, maximumDimension: CGFloat = 1600) throws -> CGImage {
+        let image: CIImage
+        var rawExposureApplied = false
+        if url.pathExtension.lowercased() == "arw", let raw = CIRAWFilter(imageURL: url) {
+            if raw.isLensCorrectionSupported { raw.isLensCorrectionEnabled = recipe.lensCorrection }
+            raw.exposure = Float(recipe.exposure)
+            rawExposureApplied = true
+            guard let output = raw.outputImage else { throw RenderError.cannotDecode }
+            image = output
+        } else if let input = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
+            image = input
+        } else { throw RenderError.cannotDecode }
+        let extent = image.extent
+        guard !extent.isEmpty, extent.width.isFinite, extent.height.isFinite else { throw RenderError.cannotDecode }
+        let scale = min(1, maximumDimension / max(extent.width, extent.height))
+        var cleaned = image
+        let noiseStrength = max(0, min(1, recipe.noiseReduction))
+        if noiseStrength > 0 {
+            let filter = CIFilter.noiseReduction()
+            filter.inputImage = image.clampedToExtent()
+            filter.noiseLevel = Float(noiseStrength * 0.1)
+            filter.sharpness = 0
+            guard let reduced = filter.outputImage else { throw RenderError.cannotRender }
+            cleaned = reduced.cropped(to: extent)
+        }
+        let proxy = cleaned.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let exposure = CIFilter.exposureAdjust()
+        exposure.inputImage = proxy
+        exposure.ev = rawExposureApplied ? 0 : Float(recipe.exposure)
+        let color = CIFilter.colorControls()
+        color.inputImage = exposure.outputImage
+        color.contrast = Float(recipe.contrast)
+        color.saturation = Float(recipe.saturation)
+        guard var output = color.outputImage else { throw RenderError.cannotRender }
+        if recipe.fringeReduction > 0 {
+            output = try reduceColorFringing(output, strength: recipe.fringeReduction)
+        }
+        // Version-1 recipes stored highlight reduction as a positive number.
+        // The UI displays its inverse so moving right always brightens highlights.
+        if recipe.highlights != 0 || recipe.shadows != 0 {
+            let coefficients = tonalCoefficients(highlight: -recipe.highlights, shadow: recipe.shadows)
+            let curve = CIFilter.colorPolynomial()
+            curve.inputImage = output
+            let vector = CIVector(x: coefficients[0], y: coefficients[1], z: coefficients[2], w: coefficients[3])
+            curve.redCoefficients = vector; curve.greenCoefficients = vector; curve.blueCoefficients = vector
+            guard let adjusted = curve.outputImage else { throw RenderError.cannotRender }; output = adjusted
+        }
+        if recipe.temperature != 0 || recipe.tint != 0 {
+            let filter = CIFilter.temperatureAndTint()
+            filter.inputImage = output
+            filter.neutral = CIVector(x: 6500, y: 0)
+            filter.targetNeutral = CIVector(x: 6500 - recipe.temperature, y: recipe.tint)
+            guard let adjusted = filter.outputImage else { throw RenderError.cannotRender }; output = adjusted
+        }
+        if recipe.vibrance != 0 {
+            let filter = CIFilter.vibrance(); filter.inputImage = output; filter.amount = Float(recipe.vibrance)
+            guard let adjusted = filter.outputImage else { throw RenderError.cannotRender }; output = adjusted
+        }
+        if recipe.faceSmoothing > 0 && !recipe.faceRegions.isEmpty {
+            let bounds = output.extent
+            let strength = min(0.6, max(0, recipe.faceSmoothing))
+            let blur = CIFilter.gaussianBlur()
+            blur.inputImage = output.clampedToExtent()
+            blur.radius = Float(max(0.5, min(bounds.width, bounds.height) * 0.0025))
+            guard let blurred = blur.outputImage?.cropped(to: bounds) else { throw RenderError.cannotRender }
+            var mask = CIImage(color: .black).cropped(to: bounds)
+            for face in recipe.faceRegions {
+                let width = CGFloat(face.width) * bounds.width
+                let height = CGFloat(face.height) * bounds.height
+                guard width > 0, height > 0 else { continue }
+                let cx = bounds.minX + CGFloat(face.x + face.width / 2) * bounds.width
+                let cy = bounds.minY + CGFloat(face.y + face.height / 2) * bounds.height
+                let stretch = height / width
+                let radial = CIFilter.radialGradient()
+                radial.center = CGPoint(x: cx, y: cy / stretch)
+                radial.radius0 = Float(width * 0.22)
+                radial.radius1 = Float(width * 0.48)
+                radial.color0 = CIColor(red: strength, green: strength, blue: strength, alpha: 1)
+                radial.color1 = CIColor(red: 0, green: 0, blue: 0, alpha: 1)
+                guard let spot = radial.outputImage?.transformed(by: CGAffineTransform(scaleX: 1, y: stretch)).cropped(to: bounds) else { throw RenderError.cannotRender }
+                let maxBlend = CIFilter.maximumCompositing(); maxBlend.inputImage = spot; maxBlend.backgroundImage = mask
+                guard let combined = maxBlend.outputImage else { throw RenderError.cannotRender }; mask = combined.cropped(to: bounds)
+            }
+            let blend = CIFilter.blendWithMask(); blend.inputImage = blurred; blend.backgroundImage = output; blend.maskImage = mask
+            guard let smoothed = blend.outputImage else { throw RenderError.cannotRender }; output = smoothed.cropped(to: bounds)
+        }
+        if recipe.faceBrightness > 0 && !recipe.faceRegions.isEmpty {
+            let mask = try regionMask(recipe.faceRegions, bounds: output.extent)
+            output = try exposureBlend(output, mask: mask, ev: min(0.8, recipe.faceBrightness))
+        }
+        if recipe.eyeClarity > 0 && !recipe.eyeRegions.isEmpty {
+            let mask = try regionMask(recipe.eyeRegions, bounds: output.extent)
+            let sharp = CIFilter.sharpenLuminance(); sharp.inputImage = output
+            sharp.sharpness = Float(min(1, recipe.eyeClarity))
+            let blend = CIFilter.blendWithMask(); blend.inputImage = sharp.outputImage; blend.backgroundImage = output; blend.maskImage = mask
+            guard let adjusted = blend.outputImage else { throw RenderError.cannotRender }
+            output = adjusted.cropped(to: output.extent)
+            output = try exposureBlend(output, mask: mask, ev: min(0.2, recipe.eyeClarity * 0.2))
+        }
+        if recipe.cornerExposure != 0 {
+            let bounds = output.extent
+            let gradient = CIFilter.radialGradient()
+            gradient.center = CGPoint(x: bounds.midX, y: bounds.midY)
+            gradient.radius0 = Float(min(bounds.width, bounds.height) * 0.18)
+            gradient.radius1 = Float(hypot(bounds.width, bounds.height) * 0.5)
+            gradient.color0 = .black; gradient.color1 = .white
+            guard let mask = gradient.outputImage?.cropped(to: bounds) else { throw RenderError.cannotRender }
+            output = try exposureBlend(output, mask: mask, ev: recipe.cornerExposure)
+        }
+        if let selection = recipe.lightingMask, recipe.localExposure != 0 {
+            let mask = try makeMask(selection, bounds: output.extent, feather: recipe.maskFeather)
+            output = try exposureBlend(output, mask: mask, ev: recipe.localExposure)
+        }
+        if recipe.sharpening > 0 {
+            let filter = CIFilter.sharpenLuminance(); filter.inputImage = output; filter.sharpness = Float(recipe.sharpening)
+            guard let adjusted = filter.outputImage else { throw RenderError.cannotRender }; output = adjusted
+        }
+        guard let result = context.createCGImage(output, from: output.extent) ?? softwareContext.createCGImage(output, from: output.extent) else { throw RenderError.cannotRender }
+        return result
+    }
+    /// Positive values brighten their tonal range; negative values darken it.
+    static func tonalCoefficients(highlight: Double, shadow: Double) -> [CGFloat] {
+        let h = max(-1, min(1, highlight)), s = max(-1, min(1, shadow))
+        return [0, 1 + s, h - 2 * s, -h + s].map { CGFloat($0) }
+    }
+
+    private static func exposureBlend(_ image: CIImage, mask: CIImage, ev: Double) throws -> CIImage {
+        let filter = CIFilter.exposureAdjust(); filter.inputImage = image; filter.ev = Float(max(-3, min(3, ev)))
+        let blend = CIFilter.blendWithMask(); blend.inputImage = filter.outputImage; blend.backgroundImage = image; blend.maskImage = mask
+        guard let result = blend.outputImage else { throw RenderError.cannotRender }
+        return result.cropped(to: image.extent)
+    }
+
+    private static func reduceColorFringing(_ image: CIImage, strength: Double) throws -> CIImage {
+        let size = 32
+        let amount = Float(max(0, min(1, strength)))
+        var values: [Float] = []
+        values.reserveCapacity(size * size * size * 4)
+        for b in 0..<size { for g in 0..<size { for r in 0..<size {
+            let red = Float(r) / Float(size - 1), green = Float(g) / Float(size - 1), blue = Float(b) / Float(size - 1)
+            let purple = max(0, min(red, blue) - green)
+            let greenFringe = max(0, green - max(red, blue))
+            let weight = min(1, max(purple, greenFringe) * 2) * amount
+            let luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+            values += [red + (luminance - red) * weight, green + (luminance - green) * weight, blue + (luminance - blue) * weight, 1]
+        } } }
+        let cube = CIFilter.colorCube(); cube.inputImage = image; cube.cubeDimension = Float(size)
+        cube.cubeData = values.withUnsafeBufferPointer { Data(buffer: $0) }
+        let edges = CIFilter.edges(); edges.inputImage = image; edges.intensity = 3
+        let blur = CIFilter.gaussianBlur(); blur.inputImage = edges.outputImage; blur.radius = 1.5
+        let blend = CIFilter.blendWithMask(); blend.inputImage = cube.outputImage; blend.backgroundImage = image; blend.maskImage = blur.outputImage
+        guard let result = blend.outputImage else { throw RenderError.cannotRender }
+        return result.cropped(to: image.extent)
+    }
+
+    private static func regionMask(_ regions: [FaceRegion], bounds: CGRect) throws -> CIImage {
+        var mask = CIImage(color: .black).cropped(to: bounds)
+        for region in regions {
+            let width = CGFloat(region.width) * bounds.width, height = CGFloat(region.height) * bounds.height
+            guard width > 0, height > 0 else { continue }
+            let cx = bounds.minX + CGFloat(region.x + region.width / 2) * bounds.width
+            let cy = bounds.minY + CGFloat(region.y + region.height / 2) * bounds.height
+            let stretch = height / width
+            let radial = CIFilter.radialGradient(); radial.center = CGPoint(x: cx, y: cy / stretch)
+            radial.radius0 = Float(width * 0.18); radial.radius1 = Float(width * 0.5)
+            radial.color0 = .white; radial.color1 = .black
+            guard let spot = radial.outputImage?.transformed(by: CGAffineTransform(scaleX: 1, y: stretch)).cropped(to: bounds) else { throw RenderError.cannotRender }
+            let merge = CIFilter.maximumCompositing(); merge.inputImage = spot; merge.backgroundImage = mask
+            guard let result = merge.outputImage else { throw RenderError.cannotRender }; mask = result.cropped(to: bounds)
+        }
+        return mask
+    }
+
+    private static func makeMask(_ mask: LightingMask, bounds: CGRect, feather: Double) throws -> CIImage {
+        guard !mask.points.isEmpty else { throw RenderError.cannotRender }
+        let scale = min(1, 1024 / max(bounds.width, bounds.height))
+        let width = max(1, Int(bounds.width * scale)), height = max(1, Int(bounds.height * scale))
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { throw RenderError.cannotRender }
+        context.setFillColor(gray: 0, alpha: 1); context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(gray: 1, alpha: 1); context.setStrokeColor(gray: 1, alpha: 1)
+        func point(_ p: MaskPoint) -> CGPoint { CGPoint(x: min(1, max(0, p.x)) * Double(width), y: min(1, max(0, p.y)) * Double(height)) }
+        if mask.shape == .brush {
+            context.setLineWidth(CGFloat(min(width, height)) * 0.08); context.setLineCap(.round); context.setLineJoin(.round)
+            let first = point(mask.points[0]); context.move(to: first)
+            for p in mask.points.dropFirst() { context.addLine(to: point(p)) }
+            if mask.points.count == 1 { context.addLine(to: CGPoint(x: first.x + 0.01, y: first.y)) }
+            context.strokePath()
+        } else if mask.points.count >= 2 {
+            let a = point(mask.points[0]), b = point(mask.points[1])
+            let rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+            if mask.shape == .oval { context.fillEllipse(in: rect) } else { context.fill(rect) }
+        }
+        guard let cg = context.makeImage() else { throw RenderError.cannotRender }
+        let blur = CIFilter.gaussianBlur(); blur.inputImage = CIImage(cgImage: cg).clampedToExtent()
+        blur.radius = Float(max(0, min(1, feather)) * Double(min(width, height)) * 0.08)
+        guard let soft = blur.outputImage?.cropped(to: CGRect(x: 0, y: 0, width: width, height: height)) else { throw RenderError.cannotRender }
+        return soft.transformed(by: CGAffineTransform(scaleX: bounds.width / CGFloat(width), y: bounds.height / CGFloat(height))).transformed(by: CGAffineTransform(translationX: bounds.minX, y: bounds.minY)).cropped(to: bounds)
+    }
+
+}
