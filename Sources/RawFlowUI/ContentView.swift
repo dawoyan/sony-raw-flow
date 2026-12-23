@@ -794,25 +794,28 @@ private struct LargePreview: View {
     }
     @ViewBuilder private func focusPreview(_ image: NSImage) -> some View {
         GeometryReader { geometry in
-            let size = image.size
-            let scale = min(geometry.size.width / max(size.width, 1), geometry.size.height / max(size.height, 1))
-            let width = size.width * scale, height = size.height * scale
-            let ox = (geometry.size.width-width)/2, oy = (geometry.size.height-height)/2
-            ZStack(alignment: .topLeading) {
-                Image(nsImage: image).resizable().frame(width: width, height: height).offset(x: ox, y: oy)
-                if showFocus, let af, let location = af.info.focusPoint, let point = AFCoordinateMapper.map(location.value, orientation: af.info.orientation ?? 1) {
-                    let swapsAxes = (5...8).contains(af.info.orientation ?? 1)
-                    let fw = af.info.focusFrame?.value.width ?? 0.04, fh = af.info.focusFrame?.value.height ?? 0.04
-                    let frameWidth = max(18, (swapsAxes ? fh : fw) * width)
-                    let frameHeight = max(18, (swapsAxes ? fw : fh) * height)
-                    Rectangle().stroke(Color.orange, style: StrokeStyle(lineWidth: 2, dash: location.confidence == .low ? [5, 4] : []))
-                        .frame(width: frameWidth, height: frameHeight)
-                        .position(x: ox + point.x*width, y: oy + point.y*height)
-                }
-                if showFocus, let imageAnalysis {
-                    ForEach(Array(imageAnalysis.faces.enumerated()), id: \.offset) { _, face in
-                        Rectangle().stroke(Color.yellow, lineWidth: 1).frame(width: face.width*width, height: face.height*height)
-                            .position(x: ox+(face.x+face.width/2)*width, y: oy+(face.y+face.height/2)*height)
+            let raw = af?.info.focusPoint?.rawValues ?? []
+            let orientation = af?.info.orientation ?? 1
+            let swaps = (5...8).contains(orientation)
+            let sensor = raw.count >= 2 ? AFSize(width: Double(raw[0]), height: Double(raw[1])) : AFSize(width: swaps ? image.size.height : image.size.width, height: swaps ? image.size.width : image.size.height)
+            if let transform = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation),
+               let facesTransform = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, coordinateSpace: .displayOriented) {
+                let rect = transform.viewImageRect
+                ZStack(alignment: .topLeading) {
+                    Image(nsImage: image).resizable().frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+                    if showFocus, let af, let location = af.info.focusPoint, let point = transform.forward(location.value) {
+                        let bounds = af.info.focusFrame.flatMap { transform.forwardBounds($0.value) }
+                        Rectangle().stroke(Color.orange, style: StrokeStyle(lineWidth: 2, dash: location.confidence == .low ? [5, 4] : []))
+                            .frame(width: max(18, bounds?.width ?? 18), height: max(18, bounds?.height ?? 18))
+                            .position(x: point.x, y: point.y)
+                    }
+                    if showFocus, let imageAnalysis {
+                        ForEach(Array(imageAnalysis.faces.enumerated()), id: \.offset) { _, face in
+                            if let box = facesTransform.forwardBounds(face) {
+                                Rectangle().stroke(Color.yellow, lineWidth: 1).frame(width: box.width, height: box.height)
+                                    .position(x: box.x+box.width/2, y: box.y+box.height/2)
+                            }
+                        }
                     }
                 }
             }
