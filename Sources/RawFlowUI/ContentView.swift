@@ -877,10 +877,19 @@ private struct LargePreview: View {
         return t.forward(point.value) == nil
     }
     private var zoomTargetLabel: String {
-        if let p = af?.info.focusPoint, p.confidence != .low, !focusOutsideCrop { return "Zoom: focus point" }
-        if !(imageAnalysis?.eyes.isEmpty ?? true) { return "Zoom: detected eye" }
-        if !(imageAnalysis?.faces.isEmpty ?? true) { return "Zoom: detected face" }
-        return "Zoom: image center"
+        let sensor = sourceGeometry?.sensorSize ?? AFSize(width: 1, height: 1)
+        let orientation = af?.info.orientation ?? sourceGeometry?.orientation ?? 1
+        guard let sony = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: 100,height: 100), orientation: orientation, rotationRadians: adjustment.angle, crop: adjustment.crop),
+              let vision = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: 100,height: 100), orientation: orientation, coordinateSpace: .displayOriented, rotationRadians: adjustment.angle, crop: adjustment.crop) else { return "Zoom: image center" }
+        switch zoomChoice(sony: sony, vision: vision).source {
+        case .focusPoint: return "Zoom: focus point"
+        case .eye: return "Zoom: detected eye"
+        case .face: return "Zoom: detected face"
+        case .center: return "Zoom: image center"
+        }
+    }
+    private func zoomChoice(sony: ImageTransform, vision: ImageTransform) -> ZoomTarget {
+        ZoomTargetSelector.select(sony: af?.info.focusPoint, eyes: imageAnalysis?.eyes.map(\.rect) ?? [], faces: imageAnalysis?.faces ?? [], sonyTransform: sony, visionTransform: vision)
     }
     @ViewBuilder private func focusPreview(_ image: NSImage) -> some View {
         GeometryReader { geometry in
@@ -889,12 +898,7 @@ private struct LargePreview: View {
             let sensor = sourceGeometry?.sensorSize ?? AFSize(width: swaps ? image.size.height : image.size.width, height: swaps ? image.size.width : image.size.height)
             if let fit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, rotationRadians: adjustment.angle, crop: adjustment.crop),
                let displayFit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, coordinateSpace: .displayOriented, rotationRadians: adjustment.angle, crop: adjustment.crop) {
-                let target: AFPoint = {
-                    if let point = af?.info.focusPoint, point.confidence != .low, let p = fit.forward(point.value) { return p }
-                    if let eye = imageAnalysis?.eyes.first { return displayFit.forward(AFPoint(x: eye.rect.x+eye.rect.width/2, y: eye.rect.y+eye.rect.height/2)) ?? AFPoint(x: geometry.size.width/2, y: geometry.size.height/2) }
-                    if let face = imageAnalysis?.faces.first { return displayFit.forward(AFPoint(x: face.x+face.width/2, y: face.y+face.height/2)) ?? AFPoint(x: geometry.size.width/2, y: geometry.size.height/2) }
-                    return AFPoint(x: geometry.size.width/2, y: geometry.size.height/2)
-                }()
+                let target = zoomChoice(sony: fit, vision: displayFit).point
                 let backing = NSApp.keyWindow?.backingScaleFactor ?? 1
                 let fullScale = image.size.width / fit.orientedSize.width
                 let zoom = actualSize && fullImage != nil ? fit.rotatedSize.width * adjustment.crop.width * fullScale / (fit.viewImageRect.width * backing) : 1

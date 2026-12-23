@@ -92,3 +92,24 @@ private func orient(_ p: AFPoint, _ orientation: Int) -> AFPoint {
     default: return p
     }
 }
+
+public enum ZoomTargetSource: String, Sendable { case focusPoint, eye, face, center }
+public struct ZoomTarget: Sendable {
+    public let point: AFPoint
+    public let source: ZoomTargetSource
+}
+public enum ZoomTargetSelector {
+    /// Sony and Vision inputs use their respective source coordinate spaces.
+    public static func select(sony: AFValue<AFPoint>?, eyes: [AFRect], faces: [AFRect], sonyTransform: ImageTransform, visionTransform: ImageTransform) -> ZoomTarget {
+        if let sony, sony.confidence != .low, let p = sonyTransform.forward(sony.value) { return ZoomTarget(point: p, source: .focusPoint) }
+        func visible(_ rects: [AFRect]) -> AFPoint? {
+            for r in rects {
+                if let p = visionTransform.forward(AFPoint(x: r.x+r.width/2,y: r.y+r.height/2)) { return p }
+            }
+            return nil
+        }
+        if let p = visible(eyes) { return ZoomTarget(point: p, source: .eye) }
+        if let p = visible(faces) { return ZoomTarget(point: p, source: .face) }
+        return ZoomTarget(point: AFPoint(x: sonyTransform.viewSize.width/2,y: sonyTransform.viewSize.height/2), source: .center)
+    }
+}

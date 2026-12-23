@@ -45,4 +45,33 @@ final class ImageTransformTests: XCTestCase {
         }
     }
 
+    func testZoomTargetFallsBackWhenEyeIsOutsideCrop() throws {
+        let crop = AFRect(x: 0.25,y: 0.25,width: 0.5,height: 0.5)
+        let transform = try XCTUnwrap(ImageTransform(sensorSize: .init(width: 900,height: 600), viewSize: .init(width: 900,height: 600), crop: crop))
+        let bad = AFRect(x: 0,y: 0,width: 0.1,height: 0.1)
+        let face = AFRect(x: 0.4,y: 0.4,width: 0.2,height: 0.2)
+        let low = AFValue(AFPoint(x: 0.5,y: 0.5), rawValues: [1], sourceTag: 1, confidence: .low)
+        let selected = ZoomTargetSelector.select(sony: low, eyes: [bad], faces: [face], sonyTransform: transform, visionTransform: transform)
+        XCTAssertEqual(selected.source, .face)
+        let high = AFValue(AFPoint(x: 0.5,y: 0.5), rawValues: [1], sourceTag: 1, confidence: .high)
+        XCTAssertEqual(ZoomTargetSelector.select(sony: high, eyes: [bad], faces: [face], sonyTransform: transform, visionTransform: transform).source, .focusPoint)
+    }
+    func testMarkedTargetInAllOrientationsAtActualSize() throws {
+        let reference = AFPoint(x: 13.0/71.0, y: 34.0/53.0)
+        let expected: [AFPoint] = [.init(x: reference.x,y: reference.y),.init(x: 1-reference.x,y: reference.y),.init(x: 1-reference.x,y: 1-reference.y),.init(x: reference.x,y: 1-reference.y),.init(x: reference.y,y: reference.x),.init(x: 1-reference.y,y: reference.x),.init(x: 1-reference.y,y: 1-reference.x),.init(x: reference.y,y: 1-reference.x)]
+        for orientation in 1...8 {
+            let fit = try XCTUnwrap(ImageTransform(sensorSize: .init(width: 71,height: 53), viewSize: .init(width: 400,height: 300), orientation: orientation))
+            let marker = try XCTUnwrap(fit.forward(reference))
+            let oriented = try XCTUnwrap(ImageTransform(sensorSize: fit.sensorSize, viewSize: fit.viewSize, orientation: orientation, coordinateSpace: .displayOriented))
+            let independentlyMapped = try XCTUnwrap(oriented.forward(expected[orientation-1]))
+            XCTAssertEqual(marker.x, independentlyMapped.x, accuracy: 1e-8); XCTAssertEqual(marker.y, independentlyMapped.y, accuracy: 1e-8)
+            let zoom = try XCTUnwrap(fit.zoomForActualPixels(backingScaleFactor: 2))
+            let unpanned = try XCTUnwrap(ImageTransform(sensorSize: fit.sensorSize, viewSize: fit.viewSize, orientation: orientation, zoom: zoom))
+            let target = try XCTUnwrap(unpanned.forward(reference))
+            let centered = try XCTUnwrap(ImageTransform(sensorSize: fit.sensorSize, viewSize: fit.viewSize, orientation: orientation, zoom: zoom, pan: unpanned.panToCenter(target)))
+            let p = try XCTUnwrap(centered.forward(reference))
+            XCTAssertEqual(p.x,200,accuracy: 1e-8); XCTAssertEqual(p.y,150,accuracy: 1e-8)
+        }
+    }
+
 }
