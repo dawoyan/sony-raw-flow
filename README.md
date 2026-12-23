@@ -99,6 +99,6 @@ It writes local overlay images for both coordinate assumptions, per-file JSON an
 
 ### Open the latest local build
 
-Double-click **Run RawFlow.command** in the project folder. It builds the current source, creates an ad-hoc-signed app in `.build/runner/RawFlow.app`, and opens that app. Quit any running copy of RawFlow first; the launcher will not start a second copy. The older `RawFlow.app` in the project folder is not replaced. If macOS blocks the launcher the first time, open it from Terminal with `./'Run RawFlow.command'` or use Finder’s Open command.
+Double-click **Run RawFlow.command** in the project folder. It builds the current source, creates an ad-hoc-signed app in `.build/runner/RawFlow.app`, and opens that app. The launcher first asks any running RawFlow process to stop so it does not start a second copy. Save edits before running it; if a process does not stop, the launcher reports its process ID. The older `RawFlow.app` in the project folder is not replaced. If macOS blocks the launcher the first time, open it from Terminal with `./'Run RawFlow.command'` or use Finder’s Open command.
 
 Help → Copy Debug Info includes the source revision for apps made by this launcher. A `-modified` suffix means source files had uncommitted changes at build time. The launcher uses the app’s existing sandbox entitlements and bundle identifier; if macOS asks for file access again, reselect the folder. Development builds and security-scoped bookmark behavior still need verification on the target Mac.

@@ -10,9 +10,29 @@ if [[ -n "$mode" && "$mode" != "--build-only" ]]; then
     printf 'Usage: %s [--build-only]\n' "$0" >&2
     exit 2
 fi
-if [[ "$mode" != "--build-only" ]] && /usr/bin/pgrep -x RawFlow >/dev/null 2>&1; then
-    printf '\nRawFlow is already running. Quit it before using this launcher, then try again.\n' >&2
-    exit 1
+if [[ "$mode" != "--build-only" ]]; then
+    if pids="$(/usr/bin/pgrep -x RawFlow 2>/dev/null)"; then
+        printf 'Closing the existing RawFlow process(es): %s\n' "$(echo "$pids" | tr '\n' ' ')"
+        if ! /usr/bin/pkill -TERM -x RawFlow; then
+            printf 'Could not close the existing RawFlow process. Open Activity Monitor, search for RawFlow, and quit it.\n' >&2
+            exit 1
+        fi
+        for _ in {1..30}; do
+            if ! /usr/bin/pgrep -x RawFlow >/dev/null 2>&1; then break; fi
+            sleep 0.1
+        done
+        if /usr/bin/pgrep -x RawFlow >/dev/null 2>&1; then
+            printf 'RawFlow is still shutting down. If it has unsaved edits, save them; otherwise force quit it in Activity Monitor and retry.\n' >&2
+            printf 'Remaining process IDs: %s\n' "$(/usr/bin/pgrep -x RawFlow | tr '\n' ' ')" >&2
+            exit 1
+        fi
+    else
+        status=$?
+        if [[ "$status" -ne 1 ]]; then
+            printf 'Could not inspect running processes (pgrep exit %s). Open Activity Monitor and quit RawFlow, then retry.\n' "$status" >&2
+            exit 1
+        fi
+    fi
 fi
 printf 'Building RawFlow from %s\n' "$project_dir"
 swift build --disable-sandbox --product RawFlow
@@ -62,5 +82,5 @@ fi
 printf '\nBuilt %s\nSource revision: %s\n' "$output_app" "$revision"
 if [[ "$mode" != "--build-only" ]]; then
     /usr/bin/open "$output_app"
-    printf 'RawFlow opened. You can close this Terminal window.\n'
+    printf 'Launch request sent to macOS. You can close this Terminal window.\n'
 fi
