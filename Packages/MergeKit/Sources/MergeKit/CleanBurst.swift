@@ -49,9 +49,11 @@ public enum Aligner {
                 let v = Double(reference.pixels[y * w + x]); sum += v; sum2 += v * v
             }
         }
-        guard sum2 / Double(count) - pow(sum / Double(count), 2) > 1e-8 else { throw MergeError.alignmentFailed }
+        let variance = sum2 / Double(count) - pow(sum / Double(count), 2)
+        guard variance > 1e-8 else { throw MergeError.alignmentFailed }
         var best: (Int, Int, Double)?
         for dy in -maxShift...maxShift {
+            try Task.checkCancellation()
             for dx in -maxShift...maxShift {
                 var error: Double = 0
                 for y in maxShift..<(h - maxShift) {
@@ -65,7 +67,8 @@ public enum Aligner {
                 if best == nil || error < best!.2 { best = (dx, dy, error) }
             }
         }
-        guard let best else { throw MergeError.alignmentFailed }
+        // A provisional relative-error gate; real scene validation needs richer features.
+        guard let best, best.2 / variance < 0.5 else { throw MergeError.alignmentFailed }
         return Alignment(translation: Translation(x: best.0, y: best.1), meanSquaredError: Float(best.2))
     }
 }
@@ -78,8 +81,9 @@ public struct BurstResult: Sendable {
 
 public enum Merger {
     /// Average only the common intersection; samples outside any input are never synthesized.
-    public static func cleanBurst(_ frames: [LinearFrame], translations: [Translation]) throws -> BurstResult {
+    public static func cleanBurst(_ frames: [LinearFrame], translations: [Translation], noiseStandardDeviation: Float? = nil) throws -> BurstResult {
         guard frames.count >= 2, translations.count == frames.count else { throw MergeError.insufficientFrames }
+        if let noiseStandardDeviation, (!noiseStandardDeviation.isFinite || noiseStandardDeviation <= 0) { throw MergeError.invalidFrame }
         let width = frames[0].width, height = frames[0].height
         guard frames.allSatisfy({ $0.width == width && $0.height == height }) else { throw MergeError.dimensionsMismatch }
         guard translations.allSatisfy({ $0.x > -width && $0.x < width && $0.y > -height && $0.y < height }) else { throw MergeError.noOverlap }
@@ -91,12 +95,19 @@ public enum Merger {
         var output = [Float]()
         output.reserveCapacity((right - left) * (bottom - top))
         for y in top..<bottom {
+            try Task.checkCancellation()
             for x in left..<right {
-                var sum = 0.0
-                for (frame, offset) in zip(frames, translations) {
-                    sum += Double(frame.pixels[(y + offset.y) * width + x + offset.x])
+                let samples = zip(frames, translations).map { frame, offset in
+                    Double(frame.pixels[(y + offset.y) * width + x + offset.x])
                 }
-                output.append(Float(sum / Double(frames.count)))
+                var accepted = samples
+                if let sigma = noiseStandardDeviation, samples.count >= 3 {
+                    let sorted = samples.sorted()
+                    let median = sorted[sorted.count / 2]
+                    // Noise level is supplied by the caller, not inferred from movement.
+                    accepted = samples.filter { abs($0 - median) <= 3 * Double(sigma) }
+                }
+                output.append(Float(accepted.reduce(0, +) / Double(accepted.count)))
             }
         }
         return BurstResult(frame: try LinearFrame(width: right - left, height: bottom - top, pixels: output), origin: Translation(x: left, y: top))

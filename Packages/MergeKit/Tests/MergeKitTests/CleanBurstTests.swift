@@ -39,4 +39,38 @@ final class CleanBurstTests: XCTestCase {
         XCTAssertThrowsError(try Aligner.align(reference: flat, source: flat, maxShift: 2))
         XCTAssertThrowsError(try Merger.cleanBurst([flat, flat], translations: [.init(x: 0, y: 0), .init(x: Int.min, y: 0)]))
     }
+    func testRejectsUnrelatedScene() throws {
+        let a = try LinearFrame(width: 32, height: 32, pixels: (0..<1024).map { Float(($0 * 37) % 251) / 251 })
+        let b = try LinearFrame(width: 32, height: 32, pixels: (0..<1024).map { Float(($0 * $0 * 13 + 9) % 241) / 241 })
+        XCTAssertThrowsError(try Aligner.align(reference: a, source: b, maxShift: 3))
+    }
+
+    func testNoiseAwareMergeRejectsLargeOutlier() throws {
+        let inputs = try [0.5, 0.51, 0.49, 1.0].map { try LinearFrame(width: 1, height: 1, pixels: [Float($0)]) }
+        let offsets = Array(repeating: Translation(x: 0, y: 0), count: 4)
+        let result = try Merger.cleanBurst(inputs, translations: offsets, noiseStandardDeviation: 0.02)
+        XCTAssertEqual(result.frame.pixels[0], 0.5, accuracy: 0.0001)
+    }
+
+    func testValidatesCameraSetupAndWarnings() {
+        func frame(camera: String? = "Sony A", focalLength: Double? = 50, aperture: Double? = 2.8) -> FrameMetadata {
+            FrameMetadata(camera: camera, lens: "Lens A", focalLength: focalLength, aperture: aperture, focusDistance: 2, exposureTime: 0.01, iso: 100, width: 40, height: 30)
+        }
+        XCTAssertTrue(FrameValidator.validate([frame(), frame()]).canMerge)
+        XCTAssertFalse(FrameValidator.validate([frame(), frame(camera: "Sony B")]).canMerge)
+        XCTAssertFalse(FrameValidator.validate([frame(), frame(focalLength: nil)]).canMerge)
+        let apertureChange = FrameValidator.validate([frame(), frame(aperture: 4)])
+        XCTAssertTrue(apertureChange.canMerge)
+        XCTAssertTrue(apertureChange.warnings.contains("Aperture differs."))
+    }
+
+    func testJobExcludesUnrelatedFrame() async throws {
+        let pixels = (0..<1024).map { Float(($0 * 37) % 251) / 251 }
+        let reference = try LinearFrame(width: 32, height: 32, pixels: pixels)
+        let unrelated = try LinearFrame(width: 32, height: 32, pixels: (0..<1024).map { Float(($0 * $0 * 13 + 9) % 241) / 241 })
+        let job = try await MergeJob.cleanBurst(frames: [reference, unrelated, reference], maxShift: 3)
+        XCTAssertEqual(job.includedIndices, [0, 2])
+        XCTAssertEqual(job.rejected.map(\.index), [1])
+    }
+
 }
