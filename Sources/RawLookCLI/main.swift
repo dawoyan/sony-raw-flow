@@ -54,7 +54,7 @@ private func run() throws {
             try writePNG(card, to: output.appendingPathComponent(name + "-comparison.png"))
             cards.append((name, plainRender.backend, card))
             let compare = pixelData(normalized[0])
-            let stages = Dictionary(uniqueKeysWithValues: zip(["cameraPreview", "plainAppleRAWDefaults", "rawflowZeroEdits", "rawflowAuto"], normalized).map { key, image in
+            let stages = Dictionary(uniqueKeysWithValues: zip(["cameraPreview", "plainSystemRender", "rawflowZeroEdits", "rawflowAuto"], normalized).map { key, image in
                 (key, metrics(image, reference: compare))
             })
             reports.append(LookMetrics(file: url.lastPathComponent, previewSource: "ImageIO embedded preview when present",
@@ -87,7 +87,11 @@ private func embeddedPreview(_ url: URL, maximumDimension: Int) -> CGImage? {
 }
 
 private func autoImage(url: URL, maximumDimension: CGFloat) throws -> (image: CGImage, reason: String) {
-    let base = try PhotoRenderer.renderPlainRAW(url: url, maximumDimension: maximumDimension)
+    let rendered = try PhotoRenderer.renderPlainRAWWithReport(url: url, maximumDimension: maximumDimension)
+    let base = rendered.image
+    guard !rendered.backend.contains("Embedded camera preview") else {
+        return (base, "No correction needed — RAW decoder unavailable; kept the camera preview unchanged")
+    }
     guard let suggestion = HazeCastAnalyzer.estimate(base), !suggestion.skipped, suggestion.confidence >= 0.62 else {
         let reason = HazeCastAnalyzer.estimate(base)?.reason ?? "No correction needed: analysis confidence is low"
         return (base, "No correction needed — \(reason)")
