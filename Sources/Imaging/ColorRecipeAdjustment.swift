@@ -51,7 +51,7 @@ enum ColorRecipeAdjustment {
     static func toneValue(_ value: Double, blacks: Double, whites: Double, midtones: Double, points: [ToneCurvePoint]) -> Double {
         let x = max(0, min(1, value))
         let black = max(-0.08, min(0.08, blacks * 0.08))
-        let white = max(-0.08, min(0.08, whites * 0.08))
+        let white = max(-0.15, min(0.15, whites * 0.18))
         let denominator = max(0.5, 1 - black - white)
         var y = max(0, min(1, (x - black) / denominator))
         y = pow(y, pow(2, -max(-1, min(1, midtones)) * 0.75))

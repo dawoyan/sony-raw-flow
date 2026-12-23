@@ -6,6 +6,7 @@ import SonyAFKit
 struct ViewportInteraction: NSViewRepresentable {
     var zoomTool: Bool
     var imageRect: AFRect
+    var sampleMode: Bool = false
     var onDoubleClick: (AFPoint) -> Void
     var onRectangle: (AFPoint, AFPoint) -> Void
     var onZoom: (Double, AFPoint) -> Void
@@ -13,15 +14,16 @@ struct ViewportInteraction: NSViewRepresentable {
     var onPan: (Double, Double) -> Void
     var onExitTool: () -> Void
     var onBackingScale: (Double) -> Void
+    var onSample: (AFPoint) -> Void = { _ in }
     func makeNSView(context: Context) -> InputView { InputView() }
     func updateNSView(_ view: InputView, context: Context) {
-        view.zoomTool = zoomTool; view.imageRect = imageRect
+        view.zoomTool = zoomTool; view.sampleMode = sampleMode; view.imageRect = imageRect
         view.onDoubleClick = onDoubleClick; view.onRectangle = onRectangle
-        view.onZoom = onZoom; view.onStepOut = onStepOut; view.onPan = onPan; view.onExitTool = onExitTool; view.onBackingScale = onBackingScale
+        view.onZoom = onZoom; view.onStepOut = onStepOut; view.onPan = onPan; view.onExitTool = onExitTool; view.onBackingScale = onBackingScale; view.onSample = onSample
         view.window?.invalidateCursorRects(for: view)
     }
     final class InputView: NSView {
-        var zoomTool = false, spaceDown = false, dragged = false
+        var zoomTool = false, sampleMode = false, spaceDown = false, dragged = false
         var imageRect = AFRect(x: 0,y: 0,width: 0,height: 0)
         var onDoubleClick: (AFPoint) -> Void = { _ in }
         var onRectangle: (AFPoint,AFPoint) -> Void = { _,_ in }
@@ -30,6 +32,7 @@ struct ViewportInteraction: NSViewRepresentable {
         var onPan: (Double,Double) -> Void = { _,_ in }
         var onExitTool: () -> Void = {}
         var onBackingScale: (Double) -> Void = { _ in }
+        var onSample: (AFPoint) -> Void = { _ in }
         private var start: NSPoint?, last: NSPoint?, selection: NSRect?
         private var drawing = false
         private var spaceEvent: NSEvent?
@@ -45,6 +48,7 @@ struct ViewportInteraction: NSViewRepresentable {
         override var acceptsFirstResponder: Bool { true }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         private var toolCursor: NSCursor {
+            if sampleMode { return .crosshair }
             if zoomTool { if #available(macOS 15, *) { return .zoomIn }; return .crosshair }
             return .openHand
         }
@@ -55,6 +59,7 @@ struct ViewportInteraction: NSViewRepresentable {
             window?.makeFirstResponder(self)
             let p = point(event)
             if event.clickCount == 2 { start = nil; selection = nil; onDoubleClick(af(p)); needsDisplay = true; return }
+            if sampleMode { start = p; last = p; dragged = false; return }
             if zoomTool && event.modifierFlags.contains(.option) { onStepOut(af(p)); return }
             start = p; last = p; dragged = false
             drawing = !spaceDown && (zoomTool || event.modifierFlags.contains(.command))
@@ -63,6 +68,7 @@ struct ViewportInteraction: NSViewRepresentable {
         override func mouseDragged(with event: NSEvent) {
             guard let start, let last else { return }
             let p = point(event); dragged = true
+            if sampleMode { return }
             if drawing {
                 let proposed = NSRect(x: min(start.x,p.x),y: min(start.y,p.y),width: abs(start.x-p.x),height: abs(start.y-p.y))
                 selection = proposed.intersection(NSRect(x: imageRect.x,y: imageRect.y,width: imageRect.width,height: imageRect.height))
@@ -71,6 +77,7 @@ struct ViewportInteraction: NSViewRepresentable {
             self.last = p
         }
         override func mouseUp(with event: NSEvent) {
+            if sampleMode, !dragged, let start, NSRect(x: imageRect.x, y: imageRect.y, width: imageRect.width, height: imageRect.height).contains(start) { onSample(af(start)) }
             defer { start = nil; last = nil; selection = nil; drawing = false; needsDisplay = true; toolCursor.set() }
             if drawing, dragged, let start { onRectangle(af(start),af(point(event))) }
         }

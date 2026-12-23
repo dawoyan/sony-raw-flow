@@ -29,11 +29,45 @@ public struct HazeCastSuggestion: Sendable, Equatable {
     }
 }
 
+public struct WhiteBalanceSampleResult: Sendable {
+    public let redGain: Double
+    public let greenGain: Double
+    public let blueGain: Double
+    public let warning: String?
+}
+
 /// Per-image, conservative estimate. It never changes a file or catalog record.
 public enum HazeCastAnalyzer {
     public static func estimate(_ image: CGImage) -> HazeCastSuggestion? {
         guard let pixels = try? RetouchBitmap.pixels(image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return nil }
         return estimate(width: pixels.width, height: pixels.height, rgba: pixels.rgba)
+    }
+
+    public static func sampleWhiteBalance(_ image: CGImage, normalizedX: Double, normalizedY: Double) -> WhiteBalanceSampleResult? {
+        guard let pixels = try? RetouchBitmap.pixels(image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return nil }
+        return sampleWhiteBalance(width: pixels.width, height: pixels.height, rgba: pixels.rgba, normalizedX: normalizedX, normalizedY: normalizedY)
+    }
+
+    static func sampleWhiteBalance(width: Int, height: Int, rgba: [UInt8], normalizedX: Double, normalizedY: Double) -> WhiteBalanceSampleResult? {
+        guard width >= 5, height >= 5, rgba.count >= width * height * 4 else { return nil }
+        let centerX = Int(max(0, min(1, normalizedX)) * Double(width - 1)), centerY = Int(max(0, min(1, normalizedY)) * Double(height - 1))
+        var channels = [0.0, 0.0, 0.0], count = 0
+        for y in max(0, centerY-2)...min(height-1, centerY+2) { for x in max(0, centerX-2)...min(width-1, centerX+2) {
+            let i = (y * width + x) * 4
+            let r8 = rgba[i], g8 = rgba[i+1], b8 = rgba[i+2]
+            // A sample with a clipped channel cannot describe neutral white balance.
+            if max(r8, g8, b8) >= 252 { continue }
+            let r = linear(Double(r8) / 255), g = linear(Double(g8) / 255), b = linear(Double(b8) / 255)
+            channels[0] += r; channels[1] += g; channels[2] += b; count += 1
+        } }
+        guard count >= 13 else { return WhiteBalanceSampleResult(redGain: 1, greenGain: 1, blueGain: 1, warning: "The 5×5 area is clipped; choose a different point.") }
+        let means = channels.map { $0 / Double(count) }
+        if means.reduce(0, +) / 3 < 0.018 { return WhiteBalanceSampleResult(redGain: 1, greenGain: 1, blueGain: 1, warning: "The 5×5 area is too dark for a reliable white balance sample.") }
+        if (means.max()! - means.min()!) / max(1e-8, means.reduce(0,+)/3) > 0.22 {
+            return WhiteBalanceSampleResult(redGain: 1, greenGain: 1, blueGain: 1, warning: "The 5×5 area is strongly colored; choose a neutral surface.")
+        }
+        let target = pow(means.reduce(1, *), 1.0/3.0)
+        return WhiteBalanceSampleResult(redGain: bounded(target/means[0], 0.75...1.25), greenGain: bounded(target/means[1], 0.75...1.25), blueGain: bounded(target/means[2], 0.75...1.25), warning: nil)
     }
 
     static func estimate(width: Int, height: Int, rgba: [UInt8]) -> HazeCastSuggestion? {
@@ -66,18 +100,23 @@ public enum HazeCastAnalyzer {
             return HazeCastSuggestion(blackOffsetsLinear: (0, 0, 0), whiteBalanceGains: (1, 1, 1), whites: 0, reason: why, confidence: 0.1, skipped: true)
         }
         // A low percentile is capped to avoid assuming that every dark object is black.
-        let rawR = min(0.065, quantile(histR, count: totalCount, q: 0.001) * 0.76)
-        let rawG = min(0.065, quantile(histG, count: totalCount, q: 0.001) * 0.76)
-        let rawB = min(0.065, quantile(histB, count: totalCount, q: 0.001) * 0.76)
+        var rawR = min(0.065, quantile(histR, count: totalCount, q: 0.001) * 0.76)
+        var rawG = min(0.065, quantile(histG, count: totalCount, q: 0.001) * 0.76)
+        var rawB = min(0.065, quantile(histB, count: totalCount, q: 0.001) * 0.76)
         var gains = (1.0, 1.0, 1.0)
         let neutralFraction = Double(neutralCount) / Double(totalCount)
         if neutralCount >= 24 {
             let mr = brightNeutralR / Double(neutralCount), mg = brightNeutralG / Double(neutralCount), mb = brightNeutralB / Double(neutralCount)
             let target = pow(max(1e-8, mr * mg * mb), 1.0 / 3.0)
             gains = (bounded(target / max(1e-8, mr), 0.9...1.1), bounded(target / max(1e-8, mg), 0.9...1.1), bounded(target / max(1e-8, mb), 0.9...1.1))
+        } else {
+            // With no neutral highlight evidence, keep a shared black offset so
+            // warm sunsets and colored stage light retain their shadow hue.
+            let shared = min(rawR, rawG, rawB)
+            rawR = shared; rawG = shared; rawB = shared
         }
         let confidence = min(0.95, 0.45 + min(0.25, neutralFraction * 15) + min(0.25, max(0, luma90 - luma01)))
-        let reason = rawB > rawR + 0.006 || rawB > rawG + 0.006 ? "Lifted blacks, blue shadows; neutral highlights provide white-balance evidence" : "Lifted blacks; neutral highlight evidence is available"
+        let reason = neutralCount < 24 ? "Lifted blacks; no neutral highlight patch, so white balance and channel-specific black correction were skipped" : (rawB > rawR + 0.006 || rawB > rawG + 0.006 ? "Lifted blacks, blue shadows; neutral highlights provide white-balance evidence" : "Lifted blacks; neutral highlight evidence is available")
         let whiteRoom = max(0, min(0.75, (0.88 - luma99) * 3.0))
         let whiteAmount = neutralCount >= 24 ? whiteRoom : 0
         return HazeCastSuggestion(blackOffsetsLinear: (rawR, rawG, rawB), whiteBalanceGains: gains, whites: whiteAmount, reason: reason, confidence: confidence, skipped: false)

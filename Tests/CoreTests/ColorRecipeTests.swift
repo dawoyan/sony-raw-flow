@@ -74,6 +74,38 @@ final class ColorRecipeTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(HazeCastAnalyzer.estimate(width: 32, height: 32, rgba: fog)).skipped)
     }
 
+    func testColoredSunsetWithoutNeutralHighlightDoesNotShiftShadowHue() throws {
+        var rgba = [UInt8](repeating: 255, count: 32 * 32 * 4)
+        for y in 0..<32 { for x in 0..<32 {
+            let i = (y * 32 + x) * 4
+            let color: (UInt8, UInt8, UInt8) = y < 16 ? (30, 15, 8) : (230, 120, 45)
+            rgba[i] = color.0; rgba[i+1] = color.1; rgba[i+2] = color.2
+        } }
+        let result = try XCTUnwrap(HazeCastAnalyzer.estimate(width: 32, height: 32, rgba: rgba))
+        XCTAssertFalse(result.skipped)
+        XCTAssertEqual(result.blackOffsetsLinear.0, result.blackOffsetsLinear.1)
+        XCTAssertEqual(result.blackOffsetsLinear.1, result.blackOffsetsLinear.2)
+        XCTAssertEqual(result.whiteBalanceGains.0, 1)
+        XCTAssertEqual(result.whiteBalanceGains.1, 1)
+        XCTAssertEqual(result.whiteBalanceGains.2, 1)
+    }
+
+    func testWhiteBalanceSamplesFiveByFiveAndWarnsForBadAreas() throws {
+        let width = 9, height = 9
+        var rgba = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height { for x in 0..<width {
+            let i = (y * width + x) * 4
+            rgba[i] = 205; rgba[i+1] = 190; rgba[i+2] = 190
+        } }
+        let neutral = try XCTUnwrap(HazeCastAnalyzer.sampleWhiteBalance(width: width, height: height, rgba: rgba, normalizedX: 0.5, normalizedY: 0.5))
+        XCTAssertNil(neutral.warning); XCTAssertLessThan(neutral.redGain, 1); XCTAssertGreaterThan(neutral.greenGain, 1)
+        let dark = [UInt8](repeating: 2, count: width * height * 4)
+        XCTAssertTrue(try XCTUnwrap(HazeCastAnalyzer.sampleWhiteBalance(width: width, height: height, rgba: dark, normalizedX: 0.5, normalizedY: 0.5)).warning?.contains("too dark") == true)
+        var colored = rgba
+        for i in stride(from: 0, to: colored.count, by: 4) { colored[i] = 230; colored[i+1] = 90; colored[i+2] = 80 }
+        XCTAssertTrue(try XCTUnwrap(HazeCastAnalyzer.sampleWhiteBalance(width: width, height: height, rgba: colored, normalizedX: 0.5, normalizedY: 0.5)).warning?.contains("strongly colored") == true)
+    }
+
     func testSubjectMaskBrushAddsAndErasesPixels() {
         let initial = SubjectMaskAdjustment(width: 16, height: 16, mask: Data(repeating: 0, count: 256))
         let painted = SubjectMaskBrush.apply(initial, points: [MaskPoint(x: 0.5, y: 0.5)], diameter: 0.5, include: true)

@@ -17,14 +17,14 @@ public enum RenderError: LocalizedError {
 
 /// Shared context avoids repeatedly creating expensive Metal resources.
 public enum PhotoRenderer {
-    private static let outputColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let outputColorSpace = CGColorSpace(name: CGColorSpace.displayP3)!
     private static let context: CIContext = {
-        let options: [CIContextOption: Any] = [.workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!, .outputColorSpace: outputColorSpace]
+        let options: [CIContextOption: Any] = [.workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!, .outputColorSpace: outputColorSpace]
         if let device = MTLCreateSystemDefaultDevice() { return CIContext(mtlDevice: device, options: options) }
         return CIContext(options: options)
     }()
 
-    private static let softwareContext = CIContext(options: [.useSoftwareRenderer: true, .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!, .outputColorSpace: outputColorSpace])
+    private static let softwareContext = CIContext(options: [.useSoftwareRenderer: true, .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!, .outputColorSpace: outputColorSpace])
 
     public static func render(url: URL, recipe: EditRecipe, maximumDimension: CGFloat = 1600) throws -> CGImage {
         let image: CIImage

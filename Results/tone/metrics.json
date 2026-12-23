@@ -1,0 +1,20 @@
+{
+  "status": "skipped",
+  "fixture": "Fixtures/tone/dog_3.jpg",
+  "reason": "The requested fixture and a matching ARW are not present in the repository. No dog-specific render or measurements were generated.",
+  "expectedMeasurements": {
+    "snowPatchRGB": null,
+    "snowPatchAverage": null,
+    "lumaPercentile001": null,
+    "newlyClippedPixelFraction": null,
+    "foreheadRGB": null,
+    "previewExportDeltaE2000Mean": null,
+    "previewExportDeltaE2000P99": null,
+    "exportedICCProfile": null
+  },
+  "providedImageAttachment": {
+    "dimensions": "6000x4000",
+    "iccProfile": "sRGB IEC61966-2.1",
+    "usedAsReferenceFixture": false
+  }
+}

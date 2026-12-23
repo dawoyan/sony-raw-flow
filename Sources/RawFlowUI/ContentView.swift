@@ -1366,7 +1366,7 @@ private struct DevelopView: View {
     @State private var photoExportMessage = ""
     @State private var hazeCastSuggestion: HazeCastSuggestion?
     @State private var hazeCastBaseRecipe: EditRecipe?
-    @State private var hazeCastStrength = 0.7
+    @State private var hazeCastStrength = 0.85
     @State private var hazeCastMessage = ""
     @State private var hazeCastWorking = false
     @State private var subjectMaskWorking = false
@@ -1375,6 +1375,8 @@ private struct DevelopView: View {
     @State private var subjectMaskBrushIncludes = true
     @State private var subjectMaskBrushDiameter = 0.08
     @State private var eyeBrushMode = false
+    @State private var whiteBalancePickMode = false
+    @State private var whiteBalanceMessage = ""
     @State private var toneAnalysis: ToneAnalysis?
     @State private var selectedToneWarning: ToneWarningKind?
     @State private var toneAnalysisGeneration = UUID()
@@ -1448,13 +1450,19 @@ private struct DevelopView: View {
                                         maskMode = nil
                                     }.frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
                                 } else {
-                                    ViewportInteraction(zoomTool: developZoomTool, imageRect: rect,
+                                    ViewportInteraction(zoomTool: developZoomTool, imageRect: rect, sampleMode: whiteBalancePickMode,
                                         onDoubleClick: { point in updateDevelopViewport { if $0.isFit { $0.zoom(to: 1, at: point) } else { $0.fit() } } },
                                         onRectangle: { start, end in updateDevelopViewport { _ = $0.zoom(from: start, to: end) } },
                                         onZoom: { factor, point in updateDevelopViewport { $0.zoom(to: $0.scale*factor, at: point) } },
                                         onStepOut: { point in updateDevelopViewport { $0.zoom(to: $0.step(up: false), at: point) } },
                                         onPan: { dx, dy in updateDevelopViewport { $0.pan(dx: dx, dy: dy) } },
-                                        onExitTool: { developZoomTool = false }, onBackingScale: { developBackingScale = $0 })
+                                        onExitTool: { developZoomTool = false; whiteBalancePickMode = false }, onBackingScale: { developBackingScale = $0 },
+                                        onSample: { point in
+                                            let pan = AFPoint(x: rect.x-(size.width-rect.width)/2, y: rect.y-(size.height-rect.height)/2)
+                                            guard let transform = ImageTransform(sensorSize: imagePixels, viewSize: size, coordinateSpace: .displayOriented, zoom: current.scale/current.fitScale, pan: pan),
+                                                  let normalized = transform.inverse(point) else { return }
+                                            sampleWhiteBalance(at: normalized)
+                                        })
                                         .frame(width: size.width, height: size.height).accessibilityLabel("Develop photo zoom and pan")
                                 }
                             }.frame(width: size.width, height: size.height, alignment: .topLeading).clipped()
@@ -1552,7 +1560,6 @@ private struct DevelopView: View {
                         Button("iPhone") { applyLook("iPhone") }
                         Button("Pixel") { applyLook("Pixel") }
                         Button("Sony") { applyLook("Sony") }
-                        Button("Snow Portrait") { applyLook("Snow Portrait") }
                     }
                     Text("Creative interpretations, not official camera profiles.").font(.caption).foregroundStyle(.secondary)
                     Text("Applying a look replaces current adjustments.").font(.caption).foregroundStyle(.secondary)
@@ -1586,6 +1593,10 @@ private struct DevelopView: View {
                     control("Tint", value: $recipe.tint, range: -60...60, defaultValue: 0)
                     control("Vibrance", value: $recipe.vibrance, range: -0.6...0.6, defaultValue: 0)
                     control("Saturation", value: $recipe.saturation, range: 0...1.5, defaultValue: 1)
+                    Button("White-balance eyedropper") { whiteBalancePickMode.toggle(); showOriginal = false }
+                        .help("Click a neutral area; RawFlow samples at least 5×5 source pixels")
+                    if whiteBalancePickMode { Text("Click snow or another neutral area. Esc cancels.").font(.caption).foregroundStyle(.orange) }
+                    if !whiteBalanceMessage.isEmpty { Text(whiteBalanceMessage).font(.caption).foregroundStyle(.secondary) }
                     control("Red white balance", value: $recipe.whiteBalanceRed, range: 0.75...1.25, defaultValue: 1)
                     control("Green white balance", value: $recipe.whiteBalanceGreen, range: 0.75...1.25, defaultValue: 1)
                     control("Blue white balance", value: $recipe.whiteBalanceBlue, range: 0.75...1.25, defaultValue: 1)
@@ -1919,6 +1930,30 @@ private struct DevelopView: View {
         showOriginal = false
     }
 
+    private func sampleWhiteBalance(at point: AFPoint) {
+        let requestID = asset.id, url = asset.sourceURL, bookmark = asset.bookmark
+        let crop = recipe.crop, straighten = recipe.straighten, x = point.x, y = point.y
+        whiteBalancePickMode = false
+        whiteBalanceMessage = "Sampling 5×5 source pixels…"
+        Task {
+            let sample = await Task.detached(priority: .userInitiated) { () -> WhiteBalanceSampleResult? in
+                var stale = false
+                let resolved = bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? url
+                let access = resolved.startAccessingSecurityScopedResource()
+                defer { if access { resolved.stopAccessingSecurityScopedResource() } }
+                var sourceRecipe = EditRecipe(); sourceRecipe.crop = crop; sourceRecipe.straighten = straighten
+                guard let image = try? PhotoRenderer.render(url: resolved, recipe: sourceRecipe, maximumDimension: 1600) else { return nil }
+                return HazeCastAnalyzer.sampleWhiteBalance(image, normalizedX: x, normalizedY: y)
+            }.value
+            guard asset.id == requestID else { return }
+            guard let sample else { whiteBalanceMessage = "Could not sample that area."; return }
+            if let warning = sample.warning { whiteBalanceMessage = warning; whiteBalancePickMode = true; return }
+            recipe.whiteBalanceRed = sample.redGain; recipe.whiteBalanceGreen = sample.greenGain; recipe.whiteBalanceBlue = sample.blueGain
+            whiteBalanceMessage = "White balance sampled from 5×5 pixels."
+            showOriginal = false
+        }
+    }
+
     private func detectSubjectMask() {
         guard !subjectMaskWorking else { return }
         subjectMaskWorking = true; subjectMaskMessage = ""
@@ -2002,7 +2037,6 @@ private struct DevelopView: View {
         case "iPhone": next.contrast = 1.06; next.shadows = 0.18; next.vibrance = 0.16; next.temperature = 120
         case "Pixel": next.contrast = 1.12; next.highlights = 0.16; next.shadows = 0.2; next.vibrance = 0.1
         case "Sony": next.contrast = 1.05; next.vibrance = 0.1; next.saturation = 1.04; next.temperature = 80
-        case "Snow Portrait": next.contrast = 1.06; next.highlights = 0.22; next.hueSaturation[5] = -0.12; next.hueSaturation[6] = -0.10
         default: break
         }
         recipe = next
