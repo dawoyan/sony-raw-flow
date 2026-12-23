@@ -16,4 +16,16 @@ final class RGBBurstTests: XCTestCase {
         XCTAssertEqual(out.frame.pixels[0], 0.25, accuracy: 1e-6)
         XCTAssertEqual(out.frame.pixels[3], 0.5, accuracy: 1e-6)
     }
+    func testPyramidFindsSyntheticSubpixelTranslation() throws {
+        let w = 96, h = 96, shiftX = 2.375, shiftY = -1.625
+        func scene(_ x: Double, _ y: Double) -> Float {
+            Float(0.5 + 0.12*sin(x*0.27) + 0.13*cos(y*0.21) + 0.1*sin(x*0.13+y*0.19) + 0.05*cos(x*0.31-y*0.23))
+        }
+        let ref = try LinearFrame(width: w, height: h, pixels: (0..<(w*h)).map { scene(Double($0%w),Double($0/w)) })
+        let source = try LinearFrame(width: w, height: h, pixels: (0..<(w*h)).map { scene(Double($0%w)-shiftX,Double($0/w)-shiftY) })
+        let match = try PyramidAligner.align(reference: ref, source: source, maxShift: 8)
+        XCTAssertEqual(match.translation.x, shiftX, accuracy: 0.25)
+        XCTAssertEqual(match.translation.y, shiftY, accuracy: 0.25)
+    }
+
 }
