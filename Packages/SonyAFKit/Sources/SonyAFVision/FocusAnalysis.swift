@@ -13,6 +13,7 @@ public struct FocusImageAnalysis: Sendable {
     public let label = "Detected by image analysis"
     public let relationship: FocusRelationship
     public let faces: [AFRect]
+    public let saliency: AFRect?
     public let eyes: [EyeMeasurement]
     public let focusSharpness: Double?
 }
@@ -24,7 +25,11 @@ public enum FocusAnalyzer {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageIfAbsent: false, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 1600] as CFDictionary) else { throw FocusAnalysisError.previewUnavailable }
         let request = VNDetectFaceLandmarksRequest()
-        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        let saliencyRequest = VNGenerateAttentionBasedSaliencyImageRequest()
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        try handler.perform([request])
+        try? handler.perform([saliencyRequest])
+        let saliency = saliencyRequest.results?.first?.salientObjects?.first.map { toRect($0.boundingBox) }
         let observations = request.results ?? []
         let faces = observations.map { toRect($0.boundingBox) }
         var eyes: [EyeMeasurement] = []
@@ -46,7 +51,7 @@ public enum FocusAnalyzer {
             else { relationship = .focusOffFace }
         } else { relationship = .unknown }
         let focusSharpness = mapped.flatMap { pixels?.sharpness(AFRect(x: $0.x-0.025, y: $0.y-0.025, width: 0.05, height: 0.05)) }
-        return FocusImageAnalysis(relationship: relationship, faces: faces, eyes: eyes, focusSharpness: focusSharpness)
+        return FocusImageAnalysis(relationship: relationship, faces: faces, saliency: saliency, eyes: eyes, focusSharpness: focusSharpness)
     }
     private static func toRect(_ r: CGRect) -> AFRect { AFRect(x: r.minX, y: 1-r.maxY, width: r.width, height: r.height) }
     private static func contains(_ r: AFRect, _ p: AFPoint) -> Bool { p.x >= r.x && p.x <= r.x+r.width && p.y >= r.y && p.y <= r.y+r.height }

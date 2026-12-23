@@ -930,7 +930,7 @@ private func analyzeFullResolutionFocus(_ image: NSImage, af: SonyAFResult, anal
         AFCoordinateMapper.map(value.value, orientation: af.info.orientation ?? 1).map { AFValue($0, rawValues: value.rawValues, sourceTag: value.sourceTag, confidence: value.confidence) }
     }
     let eyes = analysis?.eyes.map(\.rect) ?? [], faces = analysis?.faces ?? []
-    let selection = FocusRegionSelector.select(sony: orientedPoint, eyes: eyes, faces: faces, saliency: nil)
+    let selection = FocusRegionSelector.select(sony: orientedPoint, eyes: eyes, faces: faces, saliency: analysis?.saliency)
     func sharpness(_ rect: AFRect) -> Double? {
         let cx = Int((rect.x+rect.width/2)*Double(cg.width)), cy = Int((rect.y+rect.height/2)*Double(cg.height))
         let w = min(512, max(3, Int(rect.width*Double(cg.width)))), h = min(512, max(3, Int(rect.height*Double(cg.height))))
