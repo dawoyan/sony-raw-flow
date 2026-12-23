@@ -411,9 +411,13 @@ public struct ContentView: View {
         let info = Bundle.main.infoDictionary ?? [:]
         let version = info["CFBundleShortVersionString"] as? String ?? "0.1.0 (development)"
         let build = info["CFBundleVersion"] as? String ?? "local"
+        let revision = info["RawFlowBuildRevision"] as? String ?? "not recorded"
+        let executable = Bundle.main.executableURL?.path ?? "unknown"
         let report = """
         RawFlow diagnostic report
         App version: \(version) (build \(build))
+        Source revision: \(revision)
+        Executable: \(executable)
         macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)
         Architecture: \(architectureName())
         CPU cores: \(ProcessInfo.processInfo.activeProcessorCount)
