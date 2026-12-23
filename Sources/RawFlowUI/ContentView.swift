@@ -9,6 +9,8 @@ import Core
 import Imaging
 import ExportKit
 import Analysis
+import SonyAFKit
+import SonyAFVision
 
 @MainActor private enum DebugLog {
     private static let actionsKey = "RawFlow.debug.recentActions.v1"
@@ -754,21 +756,82 @@ private struct LargePreview: View {
     @Environment(\.dismiss) private var dismiss
     @State private var image: NSImage?
     @State private var loaded = false
+    @State private var af: SonyAFResult?
+    @State private var imageAnalysis: FocusImageAnalysis?
+    @State private var showFocus = true
     var body: some View {
         VStack {
             HStack { Text(item.url.lastPathComponent).lineLimit(1); Spacer(); if let onDevelop { Button("Develop", action: onDevelop) }; Button("Close") { dismiss() }.keyboardShortcut(.cancelAction) }
             Divider()
             Group {
-                if let image { Image(nsImage: image).resizable().scaledToFit() }
+                if let image { focusPreview(image) }
                 else if loaded { ContentUnavailableView("Preview unavailable", systemImage: "photo", description: Text("This file could not be opened as an image. Check that its drive is connected.")) }
                 else { ProgressView("Loading preview…") }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let af {
+                HStack {
+                    Button(showFocus ? "Hide focus overlay" : "Show focus overlay") { showFocus.toggle() }.keyboardShortcut("f", modifiers: [])
+                    Text(af.info.isPossiblyDefaultCenter ? "Focus point uncertain" : (af.info.focusPoint == nil ? "AF data: partial" : "Focus location (unverified)"))
+                    if let mode = af.info.focusMode { Text("Focus: \(mode.value.description)") }
+                    Text("Eye AF: unknown")
+                    if let imageAnalysis { Text("Detected by image analysis: \(imageAnalysis.relationship.rawValue)") }
+                    Spacer()
+                }.font(.caption)
+                HStack {
+                    Text([af.info.model, af.info.lens].compactMap { $0 }.joined(separator: " · "))
+                    if let sharpness = imageAnalysis?.focusSharpness { Text("Focus sharpness: \(sharpness, specifier: "%.1f")") }
+                    if !af.warnings.isEmpty { Text(af.warnings.joined(separator: " ")).lineLimit(2) }
+                    Spacer()
+                }.font(.caption2)
+            }
         }.padding().frame(minWidth: 700, minHeight: 500).background(Color(nsColor: .darkGray))
         .task {
             image = await Task.detached(priority: .userInitiated) { loadPreview(url: item.url, scope: item.scope, bookmark: item.bookmark, maxSize: 2400) }.value
             loaded = true
+            let value = await Task.detached(priority: .utility) { loadAFPreview(item) }.value
+            af = value.0; imageAnalysis = value.1
         }
     }
+    @ViewBuilder private func focusPreview(_ image: NSImage) -> some View {
+        GeometryReader { geometry in
+            let size = image.size
+            let scale = min(geometry.size.width / max(size.width, 1), geometry.size.height / max(size.height, 1))
+            let width = size.width * scale, height = size.height * scale
+            let ox = (geometry.size.width-width)/2, oy = (geometry.size.height-height)/2
+            ZStack(alignment: .topLeading) {
+                Image(nsImage: image).resizable().frame(width: width, height: height).offset(x: ox, y: oy)
+                if showFocus, let af, let location = af.info.focusPoint, let point = AFCoordinateMapper.map(location.value, orientation: af.info.orientation ?? 1) {
+                    let swapsAxes = (5...8).contains(af.info.orientation ?? 1)
+                    let fw = af.info.focusFrame?.value.width ?? 0.04, fh = af.info.focusFrame?.value.height ?? 0.04
+                    let frameWidth = max(18, (swapsAxes ? fh : fw) * width)
+                    let frameHeight = max(18, (swapsAxes ? fw : fh) * height)
+                    Rectangle().stroke(Color.orange, style: StrokeStyle(lineWidth: 2, dash: location.confidence == .low ? [5, 4] : []))
+                        .frame(width: frameWidth, height: frameHeight)
+                        .position(x: ox + point.x*width, y: oy + point.y*height)
+                }
+                if showFocus, let imageAnalysis {
+                    ForEach(Array(imageAnalysis.faces.enumerated()), id: \.offset) { _, face in
+                        Rectangle().stroke(Color.yellow, lineWidth: 1).frame(width: face.width*width, height: face.height*height)
+                            .position(x: ox+(face.x+face.width/2)*width, y: oy+(face.y+face.height/2)*height)
+                    }
+                }
+            }
+        }
+    }
+}
+private extension AFMode {
+    var description: String { switch self { case .named(let value): return value; case .unknown(let raw): return "Unknown (\(raw))" } }
+}
+private func loadAFPreview(_ item: PreviewItem) -> (SonyAFResult, FocusImageAnalysis?) {
+    var stale = false
+    let resolved = item.bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) }
+    let url = resolved ?? item.url
+    let accessURL = resolved ?? item.scope
+    let access = accessURL?.startAccessingSecurityScopedResource() ?? false
+    defer { if access { accessURL?.stopAccessingSecurityScopedResource() } }
+    let af = SonyAFReader.read(url: url)
+    let analysis = try? FocusAnalyzer.analyze(url: url, focusPoint: af.info.focusPoint?.value, orientation: af.info.orientation ?? 1)
+    return (af, analysis)
 }
 
 private func loadPreview(url: URL, scope: URL?, bookmark: Data?, maxSize: Int) -> NSImage? {
