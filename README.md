@@ -75,3 +75,8 @@ The Library shows an export checkbox on each thumbnail. Export review takes a sn
 
 Highlights and Shadows sliders use negative values to darken and positive values to brighten. The displayed Highlights value is the inverse of the legacy stored value. Highlights and shadows now use a consistent tonal curve in both directions, so existing tonal adjustments may look different. The curve direction is covered by numerical tests; Core Image visual output for all sliders still requires verification on a normal Mac app launch.
 
+### MergeKit prototype
+
+`Packages/MergeKit` contains an isolated experimental Clean Burst algorithm prototype for synthetic linear single-channel frames. It searches integer translations and averages the common overlap. It is not connected to the app and does not yet decode RAW, validate camera metadata, reject motion or misalignment, use Metal, or produce an editable master. The prototype must not be used for actual photo merges. No real-image quality, performance, memory, or source-integrity claims have been verified.
+
+Run its tests with `swift test --package-path Packages/MergeKit`.
