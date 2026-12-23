@@ -37,6 +37,10 @@ public enum RawFlowMenuAction {
     public static let library = Notification.Name("RawFlow.menu.library")
     public static let develop = Notification.Name("RawFlow.menu.develop")
     public static let copyDebug = Notification.Name("RawFlow.menu.copyDebug")
+    public static let zoomIn = Notification.Name("RawFlow.menu.zoomIn")
+    public static let zoomOut = Notification.Name("RawFlow.menu.zoomOut")
+    public static let zoomFit = Notification.Name("RawFlow.menu.zoomFit")
+    public static let zoomActual = Notification.Name("RawFlow.menu.zoomActual")
 }
 
 private func needsPhotoReview(_ asset: CatalogAsset) -> Bool {
@@ -751,6 +755,11 @@ private struct PreviewItem: Identifiable {
     let assetID: UUID?
 }
 
+@MainActor private enum ViewerZoomMemory {
+    static var scale: Double?
+    static var center = AFPoint(x: 0.5, y: 0.5)
+    static var wasFit = true
+}
 private struct PreviewAdjustment: Equatable {
     var quarterTurns = 0
     var straighten = 0.0
@@ -763,6 +772,7 @@ private struct LargePreview: View {
     let onDevelop: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: NSImage?
     @State private var loaded = false
     @State private var af: SonyAFResult?
@@ -771,7 +781,10 @@ private struct LargePreview: View {
     @State private var fullImage: NSImage?
     @State private var sourceGeometry: PreviewSourceGeometry?
     @State private var fullLoading = false
-    @State private var actualSize = false
+    @State private var viewport: ViewportState?
+    @State private var zoomTool = false
+    @State private var viewerBackingScale = 1.0
+    @AppStorage("RawFlow.viewer.resetZoomOnNextPhoto") private var resetZoomOnNextPhoto = false
     @State private var adjustment = PreviewAdjustment()
     @State private var adjustmentHistory: [PreviewAdjustment] = []
     @State private var focusDiagnostics: FocusDiagnostics?
@@ -782,6 +795,18 @@ private struct LargePreview: View {
             HStack { Text(item.url.lastPathComponent).lineLimit(1); Spacer(); if let onDevelop { Button("Develop", action: onDevelop) }; Button("Close") { dismiss() }.keyboardShortcut(.cancelAction) }
             Divider()
             HStack {
+                Button { zoomTool.toggle() } label: { Image(systemName: "magnifyingglass") }
+                    .keyboardShortcut("z", modifiers: [.shift]).help("Zoom tool (Shift-Z)").accessibilityLabel("Zoom tool")
+                Button { zoomStep(up: false) } label: { Image(systemName: "minus.magnifyingglass") }.help("Zoom out").accessibilityLabel("Zoom out")
+                Menu(viewport.map { fullImage == nil && !$0.isFit ? "Loading" : "\(Int(($0.scale*100).rounded()))%" } ?? "Fit") {
+                    Button("Fit") { fitViewport() }.keyboardShortcut("0", modifiers: .command)
+                    Button("100%") { zoomViewport(to: 1) }.keyboardShortcut("1", modifiers: .command)
+                    Button("200%") { zoomViewport(to: 2) }
+                    Button("400%") { zoomViewport(to: 4) }
+                    Divider()
+                    Toggle("Reset zoom for next photo", isOn: $resetZoomOnNextPhoto)
+                }.help("Zoom level").accessibilityLabel("Zoom level")
+                Button { zoomStep(up: true) } label: { Image(systemName: "plus.magnifyingglass") }.help("Zoom in").accessibilityLabel("Zoom in")
                 Button("Rotate 90°") { adjustmentHistory.append(adjustment); adjustment.quarterTurns = (adjustment.quarterTurns+1)%4 }
                 Text("Straighten")
                 Slider(value: $adjustment.straighten, in: -0.15...0.15, onEditingChanged: { if $0 { adjustmentHistory.append(adjustment) } }).frame(width: 110)
@@ -802,9 +827,9 @@ private struct LargePreview: View {
                     Button(showFocus ? "Hide focus overlay" : "Show focus overlay") { showFocus.toggle() }.keyboardShortcut("f", modifiers: [])
                     Text(previewGeometryMismatch ? "Preview aspect differs; waiting for full resolution" : (focusOutsideCrop ? "Focus point outside crop" : (af.info.isPossiblyDefaultCenter ? "Focus point uncertain" : (af.info.focusPoint == nil ? "AF data: partial" : "Focus location (unverified)"))))
                     if let mode = af.info.focusMode { Text("Focus: \(mode.value.description)") }
-                    Button(actualSize ? "Fit" : "100%") { actualSize.toggle() }.keyboardShortcut("z", modifiers: []).disabled(fullImage == nil)
+                    Button(viewport?.isFit == false ? "Fit" : "100%") { toggleFocusZoom() }.keyboardShortcut("z", modifiers: []).disabled(fullImage == nil)
                     if fullLoading { Text("Loading full resolution") }
-                    if actualSize { Text(zoomTargetLabel) }
+                    if viewport?.isFit == false { Text(zoomTargetLabel) }
                     Text("Eye AF: unknown")
                     if let imageAnalysis { Text("Detected by image analysis: \(imageAnalysis.relationship.rawValue)") }
                     Spacer()
@@ -834,9 +859,18 @@ private struct LargePreview: View {
                 }.font(.caption2)
             }
         }.padding().frame(minWidth: 700, minHeight: 500).background(Color(nsColor: .darkGray))
+        .onExitCommand { if zoomTool { zoomTool = false } else { dismiss() } }
+        .onDisappear {
+            if let viewport { ViewerZoomMemory.scale = viewport.scale; ViewerZoomMemory.center = viewport.center; ViewerZoomMemory.wasFit = viewport.isFit }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: RawFlowMenuAction.zoomIn)) { _ in zoomStep(up: true) }
+        .onReceive(NotificationCenter.default.publisher(for: RawFlowMenuAction.zoomOut)) { _ in zoomStep(up: false) }
+        .onReceive(NotificationCenter.default.publisher(for: RawFlowMenuAction.zoomFit)) { _ in fitViewport() }
+        .onReceive(NotificationCenter.default.publisher(for: RawFlowMenuAction.zoomActual)) { _ in zoomViewport(to: 1) }
         .task(id: item.id) {
             let token = loadGeneration.begin()
-            image = nil; fullImage = nil; sourceGeometry = nil; af = nil; imageAnalysis = nil; focusDiagnostics = nil; dismissedFocusReview = false; loaded = false; actualSize = false
+            if resetZoomOnNextPhoto { viewport?.fit() }
+            image = nil; fullImage = nil; sourceGeometry = nil; af = nil; imageAnalysis = nil; focusDiagnostics = nil; dismissedFocusReview = false; loaded = false
             async let dimensions = cancellablePreviewWork { loadSourceGeometry(item) }
             let preview = await cancellablePreviewWork { loadPreview(url: item.url, scope: item.scope, bookmark: item.bookmark, maxSize: 2400, embeddedOnly: true) }
             let geometry = await dimensions
@@ -856,6 +890,36 @@ private struct LargePreview: View {
                 guard !Task.isCancelled, loadGeneration.isCurrent(token) else { return }
                 focusDiagnostics = diagnostics
             }
+        }
+    }
+    private func configureViewport(imageSize: AFSize, viewSize: AFSize, backing: Double) {
+        if viewport == nil {
+            viewport = ViewportState(imageSize: imageSize, viewSize: viewSize, backingScale: backing)
+            if !resetZoomOnNextPhoto, !ViewerZoomMemory.wasFit, let scale = ViewerZoomMemory.scale { viewport?.restore(scale: scale, center: ViewerZoomMemory.center) }
+        } else { viewport?.resize(viewSize: viewSize, imageSize: imageSize, backingScale: backing) }
+    }
+    private func updateViewport(animated: Bool = false, _ update: (inout ViewportState) -> Void) {
+        guard var value = viewport else { return }
+        update(&value)
+        if animated && !reduceMotion { withAnimation(.easeInOut(duration: 0.15)) { viewport = value } }
+        else { viewport = value }
+    }
+    private func fitViewport() { updateViewport(animated: true) { $0.fit() } }
+    private func zoomViewport(to scale: Double) { updateViewport(animated: true) { $0.zoom(to: scale, at: AFPoint(x: $0.viewSize.width/2,y: $0.viewSize.height/2)) } }
+    private func zoomStep(up: Bool) { updateViewport(animated: true) { $0.zoom(to: $0.step(up: up), at: AFPoint(x: $0.viewSize.width/2,y: $0.viewSize.height/2)) } }
+    private func toggleFocusZoom() {
+        guard let v = viewport else { return }
+        if !v.isFit { fitViewport(); return }
+        let sensor = sourceGeometry?.sensorSize ?? AFSize(width: 1,height: 1), orientation = af?.info.orientation ?? sourceGeometry?.orientation ?? 1
+        guard let sony = ImageTransform(sensorSize: sensor, viewSize: v.viewSize, orientation: orientation, rotationRadians: adjustment.angle, crop: adjustment.crop),
+              let vision = ImageTransform(sensorSize: sensor, viewSize: v.viewSize, orientation: orientation, coordinateSpace: .displayOriented, rotationRadians: adjustment.angle, crop: adjustment.crop) else { zoomViewport(to: 1); return }
+        let target = zoomChoice(sony: sony, vision: vision).point
+        updateViewport(animated: true) { value in
+            let before = value.imageRect
+            let imagePoint = AFPoint(x: (target.x-before.x)/before.width, y: (target.y-before.y)/before.height)
+            value.zoom(to: 1, at: target)
+            let after = value.imageRect
+            value.pan(dx: value.viewSize.width/2-(after.x+imagePoint.x*after.width), dy: value.viewSize.height/2-(after.y+imagePoint.y*after.height))
         }
     }
     private func overrideFocusDecision(_ flag: PickFlag) {
@@ -898,20 +962,20 @@ private struct LargePreview: View {
             let orientation = af?.info.orientation ?? sourceGeometry?.orientation ?? 1
             let swaps = (5...8).contains(orientation)
             let sensor = sourceGeometry?.sensorSize ?? AFSize(width: swaps ? image.size.height : image.size.width, height: swaps ? image.size.width : image.size.height)
-            if let fit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, rotationRadians: adjustment.angle, crop: adjustment.crop),
-               let displayFit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, coordinateSpace: .displayOriented, rotationRadians: adjustment.angle, crop: adjustment.crop) {
-                let target = zoomChoice(sony: fit, vision: displayFit).point
-                let backing = NSApp.keyWindow?.backingScaleFactor ?? 1
-                let fullScale = image.size.width / fit.orientedSize.width
-                let zoom = actualSize && fullImage != nil ? fit.rotatedSize.width * adjustment.crop.width * fullScale / (fit.viewImageRect.width * backing) : 1
-                let pan = actualSize ? AFPoint(x: (geometry.size.width/2-target.x)*zoom, y: (geometry.size.height/2-target.y)*zoom) : AFPoint(x: 0,y: 0)
+            if let fit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, rotationRadians: adjustment.angle, crop: adjustment.crop) {
+                let imagePixels = AFSize(width: fit.rotatedSize.width*adjustment.crop.width, height: fit.rotatedSize.height*adjustment.crop.height)
+                let backing = viewerBackingScale
+                let current = viewport ?? ViewportState(imageSize: imagePixels, viewSize: fit.viewSize, backingScale: backing)!
+                let zoom = current.scale/current.fitScale
+                let desired = current.imageRect
+                let pan = AFPoint(x: desired.x-(geometry.size.width-desired.width)/2, y: desired.y-(geometry.size.height-desired.height)/2)
                 if let transform = ImageTransform(sensorSize: sensor, viewSize: fit.viewSize, orientation: orientation, rotationRadians: adjustment.angle, crop: adjustment.crop, zoom: zoom, pan: pan),
                    let facesTransform = ImageTransform(sensorSize: sensor, viewSize: fit.viewSize, orientation: orientation, coordinateSpace: .displayOriented, rotationRadians: adjustment.angle, crop: adjustment.crop, zoom: zoom, pan: pan) {
                     let rect = transform.viewImageRect
                     ZStack(alignment: .topLeading) {
                         let pixelScale = rect.width / (transform.rotatedSize.width * adjustment.crop.width)
                         let oriented = transform.orientedSize, rotated = transform.rotatedSize
-                        Image(nsImage: image).resizable()
+                        Image(nsImage: image).resizable().interpolation(current.scale > 2 ? .none : .high)
                             .frame(width: oriented.width*pixelScale, height: oriented.height*pixelScale)
                             .rotationEffect(.radians(adjustment.angle))
                             .position(x: rect.x + (0.5-adjustment.crop.x)*rotated.width*pixelScale,
@@ -929,7 +993,22 @@ private struct LargePreview: View {
                                 }
                             }
                         }
+                        ViewportInteraction(zoomTool: zoomTool, imageRect: current.imageRect,
+                            onDoubleClick: { point in updateViewport(animated: true) { v in if v.isFit { v.zoom(to: 1, at: point) } else { v.fit() } } },
+                            onRectangle: { start, end in updateViewport(animated: true) { _ = $0.zoom(from: start, to: end) } },
+                            onZoom: { factor, point in updateViewport { $0.zoom(to: $0.scale*factor, at: point) } },
+                            onStepOut: { point in updateViewport(animated: true) { $0.zoom(to: $0.step(up: false), at: point) } },
+                            onPan: { dx, dy in updateViewport { $0.pan(dx: dx, dy: dy) } },
+                            onExitTool: { zoomTool = false },
+                            onBackingScale: { viewerBackingScale = $0 })
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .accessibilityLabel("Photo zoom and pan area")
                     }.frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading).clipped()
+                    .onAppear { configureViewport(imageSize: imagePixels, viewSize: fit.viewSize, backing: backing) }
+                    .onChange(of: geometry.size) { _, _ in configureViewport(imageSize: imagePixels, viewSize: fit.viewSize, backing: backing) }
+                    .onChange(of: adjustment) { _, _ in configureViewport(imageSize: imagePixels, viewSize: fit.viewSize, backing: backing) }
+                    .onChange(of: sourceGeometry?.sensorSize) { _, _ in configureViewport(imageSize: imagePixels, viewSize: fit.viewSize, backing: backing) }
+                    .onChange(of: viewerBackingScale) { _, _ in configureViewport(imageSize: imagePixels, viewSize: fit.viewSize, backing: backing) }
                 }
             }
         }

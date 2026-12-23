@@ -36,6 +36,12 @@ struct RawFlowApp: App {
                 Button("Show Library") { post(RawFlowMenuAction.library) }.keyboardShortcut("g", modifiers: [])
                 Button("Develop Selected Photo") { post(RawFlowMenuAction.develop) }.keyboardShortcut("d", modifiers: [])
             }
+            CommandMenu("View") {
+                Button("Zoom In") { post(RawFlowMenuAction.zoomIn) }.keyboardShortcut("+", modifiers: .command)
+                Button("Zoom Out") { post(RawFlowMenuAction.zoomOut) }.keyboardShortcut("-", modifiers: .command)
+                Button("Fit") { post(RawFlowMenuAction.zoomFit) }.keyboardShortcut("0", modifiers: .command)
+                Button("Actual Size") { post(RawFlowMenuAction.zoomActual) }.keyboardShortcut("1", modifiers: .command)
+            }
             CommandGroup(replacing: .help) {
                 Button("Copy Debug Info") { post(RawFlowMenuAction.copyDebug) }
             }
