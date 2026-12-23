@@ -696,6 +696,20 @@ public struct ContentView: View {
         if panel.runModal() == .OK { destination = panel.url }
     }
 
+    private enum MatchingImportDecision { case replace, skip, cancel }
+    @MainActor private func chooseMatchingImportAction(name: String, path: String) -> MatchingImportDecision {
+        let alert = NSAlert()
+        alert.messageText = "An identical file already exists"
+        alert.informativeText = "\(name) is byte-for-byte identical to the file already at:\n\(path)\n\nChoose what to do for all identical conflicts in this import. Files with the same name but different contents are kept under a new numbered name."
+        alert.addButton(withTitle: "Replace all identical")
+        alert.addButton(withTitle: "Skip all identical")
+        alert.addButton(withTitle: "Cancel import")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .replace
+        case .alertSecondButtonReturn: return .skip
+        default: return .cancel
+        }
+    }
     @MainActor private func startImport() {
         guard let source else { return }
         let items = candidates.filter { selected.contains($0.url) }
@@ -710,39 +724,77 @@ public struct ContentView: View {
                 if destinationAccess { destination?.stopAccessingSecurityScopedResource() }
                 busy = false
             }
-            var imported = 0
+            var imported = 0, skipped = 0, renamed = 0
+            var failures: [String] = []
+            var matchingDecision: MatchingImportDecision?
+            var cancelled = false
             do {
                 var hashes = Set(importHistory.map(\.fingerprint))
                 let historyStore = try ImportHistoryStore.applicationDefault()
-                for item in items {
-                    status = "Checking \(item.url.lastPathComponent)…"
-                    let fingerprint = try await Task.detached(priority: .utility) { try MediaImporter.contentFingerprint(item.url) }.value
-                    if let scanned = item.fingerprint, scanned != fingerprint { throw ImportError.sourceChanged }
-                    if onlyNew && (hashes.contains(fingerprint) || importedLocation(item) != nil) { continue }
-                    status = "Importing \(imported + 1) of \(items.count): \(item.url.lastPathComponent)"
-                    let resultURL: URL
-                    if copy, let destination {
-                        resultURL = try await Task.detached(priority: .utility) { try MediaImporter.copyIntoOriginals(item.url, kind: item.kind, destination: destination) }.value
-                    } else { resultURL = item.url }
+                var catalogPaths = Set(assets.map { resolvedURL(for: $0).standardizedFileURL.resolvingSymlinksInPath().path })
+                importLoop: for item in items {
                     do {
-                        let bookmark = try resultURL.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
-                        let asset = try CatalogAsset(sourceURL: resultURL, mediaKind: item.kind, bookmark: bookmark, captureDate: item.captureDate)
-                        asset.importIdentity = item.identity
-                        context.insert(asset)
-                        try context.save()
+                        status = "Checking \(item.url.lastPathComponent)…"
+                        let fingerprint = try await Task.detached(priority: .utility) { try MediaImporter.contentFingerprint(item.url) }.value
+                        if let scanned = item.fingerprint, scanned != fingerprint { throw ImportError.sourceChanged }
+                        if onlyNew && (hashes.contains(fingerprint) || importedLocation(item) != nil) {
+                            skipped += 1; selected.remove(item.url); continue
+                        }
+                        status = "Importing \(imported + skipped + failures.count + 1) of \(items.count): \(item.url.lastPathComponent)"
+                        let resultURL: URL
+                        if copy, let destination {
+                            let conflict = try await Task.detached(priority: .utility) {
+                                try MediaImporter.inspectDestination(source: item.url, kind: item.kind, destination: destination, fingerprint: fingerprint)
+                            }.value
+                            let output: URL
+                            let replace: Bool
+                            var didRename = false
+                            switch conflict {
+                            case .sourceIsDestination:
+                                // Never replace the input file with itself.
+                                skipped += 1; selected.remove(item.url); continue importLoop
+                            case .absent(let url): output = url; replace = false
+                            case .different(let url):
+                                output = try await Task.detached(priority: .utility) { try MediaImporter.availableDestination(for: url) }.value
+                                replace = false; didRename = true
+                            case .identical(let url):
+                                if matchingDecision == nil { matchingDecision = chooseMatchingImportAction(name: item.url.lastPathComponent, path: url.path) }
+                                switch matchingDecision! {
+                                case .skip: skipped += 1; selected.remove(item.url); continue importLoop
+                                case .cancel: cancelled = true; break importLoop
+                                case .replace: output = url; replace = true
+                                }
+                            }
+                            resultURL = try await Task.detached(priority: .utility) {
+                                try MediaImporter.copyForImport(item.url, to: output, expectedFingerprint: fingerprint, replaceIdentical: replace)
+                            }.value
+                            if didRename { renamed += 1 }
+                        } else { resultURL = item.url }
+                        let path = resultURL.standardizedFileURL.resolvingSymlinksInPath().path
+                        if !catalogPaths.contains(path) {
+                            do {
+                                let bookmark = try resultURL.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+                                let asset = try CatalogAsset(sourceURL: resultURL, mediaKind: item.kind, bookmark: bookmark, captureDate: item.captureDate)
+                                asset.importIdentity = item.identity
+                                context.insert(asset); try context.save(); catalogPaths.insert(path)
+                            } catch {
+                                context.rollback()
+                                // Keep any verified copy if catalog insertion fails.
+                                throw error
+                            }
+                        }
+                        imported += 1; selected.remove(item.url)
+                        try historyStore.record(fingerprint: fingerprint, location: resultURL)
+                        hashes.insert(fingerprint)
                     } catch {
-                        context.rollback()
-                        // A verified copy is deliberately retained if catalog insertion fails.
-                        throw error
+                        failures.append("\(item.url.lastPathComponent): \(error.localizedDescription)")
                     }
-                    imported += 1; selected.remove(item.url)
-                    try historyStore.record(fingerprint: fingerprint, location: resultURL)
-                    hashes.insert(fingerprint)
                 }
-                status = "Imported \(imported) files."
-                DebugLog.record("Import finished: \(imported) file(s)")
-                libraryStatus = copy ? "Imported \(imported) files to \(destination?.path ?? "destination")." : "Imported \(imported) references. Originals remain in their current folder."
-                showImporter = false
+                status = "\(cancelled ? "Stopped." : "Finished.") Imported \(imported), skipped \(skipped), renamed \(renamed), failed \(failures.count)."
+                DebugLog.record("Import finished: \(imported) imported, \(skipped) skipped, \(failures.count) failed")
+                libraryStatus = status
+                if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
+                if !cancelled && failures.isEmpty { showImporter = false }
             } catch { status = "Stopped after importing \(imported) files."; errorMessage = error.localizedDescription }
         }
     }

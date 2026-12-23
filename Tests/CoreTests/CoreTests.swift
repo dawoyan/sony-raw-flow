@@ -139,6 +139,45 @@ final class ImportTests: XCTestCase {
         XCTAssertNotEqual(hash, try MediaImporter.contentFingerprint(second))
     }
 
+    func testMatchingCollisionCanBeReplacedAndChangedDestinationIsProtected() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let card = root.appendingPathComponent("card"), output = root.appendingPathComponent("output"), raw = output.appendingPathComponent("RAW")
+        try FileManager.default.createDirectory(at: card, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: raw, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = card.appendingPathComponent("photo.ARW"), existing = raw.appendingPathComponent("photo.ARW")
+        let data = Data("identical source bytes".utf8)
+        try data.write(to: source); try data.write(to: existing)
+        let hash = try MediaImporter.contentFingerprint(source)
+        if case .identical(let url) = try MediaImporter.inspectDestination(source: source, kind: .raw, destination: output, fingerprint: hash) { XCTAssertEqual(url, existing) }
+        else { XCTFail("Expected identical conflict") }
+        _ = try MediaImporter.copyForImport(source, to: existing, expectedFingerprint: hash, replaceIdentical: true)
+        XCTAssertEqual(try Data(contentsOf: existing), data); XCTAssertEqual(try Data(contentsOf: source), data)
+        let different = Data("a different photo".utf8); try different.write(to: existing)
+        XCTAssertThrowsError(try MediaImporter.copyForImport(source, to: existing, expectedFingerprint: hash, replaceIdentical: true))
+        XCTAssertEqual(try Data(contentsOf: existing), different)
+        XCTAssertThrowsError(try MediaImporter.copyForImport(source, to: source, expectedFingerprint: hash, replaceIdentical: true))
+    }
+
+    func testDifferentCollisionKeepsBothAndContinues() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let card = root.appendingPathComponent("card"), output = root.appendingPathComponent("output"), raw = output.appendingPathComponent("RAW")
+        try FileManager.default.createDirectory(at: card, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: raw, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = card.appendingPathComponent("photo.ARW"), existing = raw.appendingPathComponent("photo.ARW")
+        try Data("new".utf8).write(to: source); try Data("old".utf8).write(to: existing)
+        let hash = try MediaImporter.contentFingerprint(source)
+        if case .different = try MediaImporter.inspectDestination(source: source, kind: .raw, destination: output, fingerprint: hash) {} else { XCTFail("Expected different conflict") }
+        let outputURL = try MediaImporter.availableDestination(for: existing)
+        XCTAssertEqual(outputURL.lastPathComponent, "photo_1.ARW")
+        _ = try MediaImporter.copyForImport(source, to: outputURL, expectedFingerprint: hash, replaceIdentical: false)
+        XCTAssertEqual(try Data(contentsOf: existing), Data("old".utf8))
+        XCTAssertEqual(try Data(contentsOf: outputURL), Data("new".utf8))
+        XCTAssertEqual(try Data(contentsOf: source), Data("new".utf8))
+        XCTAssertEqual(try MediaImporter.availableDestination(for: existing).lastPathComponent, "photo_2.ARW")
+    }
+
     func testScanAndVerifiedCopyPreserveOriginalAndAvoidOverwrite() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let source = root.appendingPathComponent("source")
