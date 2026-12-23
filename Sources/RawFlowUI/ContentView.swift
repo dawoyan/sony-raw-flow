@@ -750,6 +750,13 @@ private struct PreviewItem: Identifiable {
     let assetID: UUID?
 }
 
+private struct PreviewAdjustment: Equatable {
+    var quarterTurns = 0
+    var straighten = 0.0
+    var cropInset = 0.0
+    var angle: Double { Double(quarterTurns) * .pi / 2 + straighten }
+    var crop: AFRect { AFRect(x: cropInset, y: cropInset, width: 1-2*cropInset, height: 1-2*cropInset) }
+}
 private struct LargePreview: View {
     let item: PreviewItem
     let onDevelop: (() -> Void)?
@@ -762,10 +769,22 @@ private struct LargePreview: View {
     @State private var fullImage: NSImage?
     @State private var fullLoading = false
     @State private var actualSize = false
+    @State private var adjustment = PreviewAdjustment()
+    @State private var adjustmentHistory: [PreviewAdjustment] = []
     var body: some View {
         VStack {
             HStack { Text(item.url.lastPathComponent).lineLimit(1); Spacer(); if let onDevelop { Button("Develop", action: onDevelop) }; Button("Close") { dismiss() }.keyboardShortcut(.cancelAction) }
             Divider()
+            HStack {
+                Button("Rotate 90°") { adjustmentHistory.append(adjustment); adjustment.quarterTurns = (adjustment.quarterTurns+1)%4 }
+                Text("Straighten")
+                Slider(value: $adjustment.straighten, in: -0.15...0.15, onEditingChanged: { if $0 { adjustmentHistory.append(adjustment) } }).frame(width: 110)
+                Text("Crop")
+                Slider(value: $adjustment.cropInset, in: 0...0.4, onEditingChanged: { if $0 { adjustmentHistory.append(adjustment) } }).frame(width: 110)
+                Button("Undo") { if let previous = adjustmentHistory.popLast() { adjustment = previous } }.disabled(adjustmentHistory.isEmpty)
+                Button("Reset") { adjustmentHistory.append(adjustment); adjustment = PreviewAdjustment() }
+                Spacer()
+            }.font(.caption)
             Group {
                 if let image { focusPreview(image) }
                 else if loaded { ContentUnavailableView("Preview unavailable", systemImage: "photo", description: Text("This file could not be opened as an image. Check that its drive is connected.")) }
@@ -774,7 +793,7 @@ private struct LargePreview: View {
             if let af {
                 HStack {
                     Button(showFocus ? "Hide focus overlay" : "Show focus overlay") { showFocus.toggle() }.keyboardShortcut("f", modifiers: [])
-                    Text(af.info.isPossiblyDefaultCenter ? "Focus point uncertain" : (af.info.focusPoint == nil ? "AF data: partial" : "Focus location (unverified)"))
+                    Text(focusOutsideCrop ? "Focus point outside crop" : (af.info.isPossiblyDefaultCenter ? "Focus point uncertain" : (af.info.focusPoint == nil ? "AF data: partial" : "Focus location (unverified)")))
                     if let mode = af.info.focusMode { Text("Focus: \(mode.value.description)") }
                     Button(actualSize ? "Fit" : "100%") { actualSize.toggle() }.keyboardShortcut("z", modifiers: []).disabled(fullImage == nil)
                     if fullLoading { Text("Loading full resolution") }
@@ -807,6 +826,11 @@ private struct LargePreview: View {
             af = value.0; imageAnalysis = value.1
         }
     }
+    private var focusOutsideCrop: Bool {
+        guard let af, let point = af.info.focusPoint, point.rawValues.count >= 2,
+              let t = ImageTransform(sensorSize: AFSize(width: Double(point.rawValues[0]), height: Double(point.rawValues[1])), viewSize: AFSize(width: 100, height: 100), orientation: af.info.orientation ?? 1, rotationRadians: adjustment.angle, crop: adjustment.crop) else { return false }
+        return t.forward(point.value) == nil
+    }
     private var zoomTargetLabel: String {
         if let p = af?.info.focusPoint, p.confidence != .low { return "Zoom: focus point" }
         if !(imageAnalysis?.eyes.isEmpty ?? true) { return "Zoom: detected eye" }
@@ -819,8 +843,8 @@ private struct LargePreview: View {
             let orientation = af?.info.orientation ?? 1
             let swaps = (5...8).contains(orientation)
             let sensor = raw.count >= 2 ? AFSize(width: Double(raw[0]), height: Double(raw[1])) : AFSize(width: swaps ? image.size.height : image.size.width, height: swaps ? image.size.width : image.size.height)
-            if let fit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation),
-               let displayFit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, coordinateSpace: .displayOriented) {
+            if let fit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, rotationRadians: adjustment.angle, crop: adjustment.crop),
+               let displayFit = ImageTransform(sensorSize: sensor, viewSize: AFSize(width: geometry.size.width, height: geometry.size.height), orientation: orientation, coordinateSpace: .displayOriented, rotationRadians: adjustment.angle, crop: adjustment.crop) {
                 let target: AFPoint = {
                     if let point = af?.info.focusPoint, point.confidence != .low, let p = fit.forward(point.value) { return p }
                     if let eye = imageAnalysis?.eyes.first { return displayFit.forward(AFPoint(x: eye.rect.x+eye.rect.width/2, y: eye.rect.y+eye.rect.height/2)) ?? AFPoint(x: geometry.size.width/2, y: geometry.size.height/2) }
@@ -828,13 +852,21 @@ private struct LargePreview: View {
                     return AFPoint(x: geometry.size.width/2, y: geometry.size.height/2)
                 }()
                 let backing = NSApp.keyWindow?.backingScaleFactor ?? 1
-                let zoom = actualSize && fullImage != nil ? image.size.width / (fit.viewImageRect.width * backing) : 1
+                let fullScale = image.size.width / fit.orientedSize.width
+                let zoom = actualSize && fullImage != nil ? fit.rotatedSize.width * adjustment.crop.width * fullScale / (fit.viewImageRect.width * backing) : 1
                 let pan = actualSize ? AFPoint(x: (geometry.size.width/2-target.x)*zoom, y: (geometry.size.height/2-target.y)*zoom) : AFPoint(x: 0,y: 0)
-                if let transform = ImageTransform(sensorSize: sensor, viewSize: fit.viewSize, orientation: orientation, zoom: zoom, pan: pan),
-                   let facesTransform = ImageTransform(sensorSize: sensor, viewSize: fit.viewSize, orientation: orientation, coordinateSpace: .displayOriented, zoom: zoom, pan: pan) {
+                if let transform = ImageTransform(sensorSize: sensor, viewSize: fit.viewSize, orientation: orientation, rotationRadians: adjustment.angle, crop: adjustment.crop, zoom: zoom, pan: pan),
+                   let facesTransform = ImageTransform(sensorSize: sensor, viewSize: fit.viewSize, orientation: orientation, coordinateSpace: .displayOriented, rotationRadians: adjustment.angle, crop: adjustment.crop, zoom: zoom, pan: pan) {
                     let rect = transform.viewImageRect
                     ZStack(alignment: .topLeading) {
-                        Image(nsImage: image).resizable().frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+                        let pixelScale = rect.width / (transform.rotatedSize.width * adjustment.crop.width)
+                        let oriented = transform.orientedSize, rotated = transform.rotatedSize
+                        Image(nsImage: image).resizable()
+                            .frame(width: oriented.width*pixelScale, height: oriented.height*pixelScale)
+                            .rotationEffect(.radians(adjustment.angle))
+                            .position(x: rect.x + (0.5-adjustment.crop.x)*rotated.width*pixelScale,
+                                      y: rect.y + (0.5-adjustment.crop.y)*rotated.height*pixelScale)
+                            .mask(alignment: .topLeading) { Rectangle().frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y) }
                         if showFocus, let af, let location = af.info.focusPoint, let point = transform.forward(location.value) {
                             let bounds = af.info.focusFrame.flatMap { transform.forwardBounds($0.value) }
                             Rectangle().stroke(Color.orange, style: StrokeStyle(lineWidth: 2, dash: location.confidence == .low ? [5, 4] : []))
