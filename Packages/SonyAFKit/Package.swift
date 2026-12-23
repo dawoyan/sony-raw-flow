@@ -1,8 +1,8 @@
 // swift-tools-version: 5.10
 import PackageDescription
 
-var products: [Product] = [.library(name: "SonyAFKit", targets: ["SonyAFKit"])]
-var targets: [Target] = [.target(name: "SonyAFKit"), .testTarget(name: "SonyAFKitTests", dependencies: ["SonyAFKit"])]
+var products: [Product] = [.library(name: "SonyAFKit", targets: ["SonyAFKit"]), .library(name: "SmartCull", targets: ["SmartCull"])]
+var targets: [Target] = [.target(name: "SonyAFKit"), .target(name: "SmartCull", dependencies: ["SonyAFKit"]), .testTarget(name: "SonyAFKitTests", dependencies: ["SonyAFKit"]), .testTarget(name: "SmartCullTests", dependencies: ["SmartCull", "SonyAFKit"])]
 #if os(macOS)
 products.append(.library(name: "SonyAFVision", targets: ["SonyAFVision"]))
 targets.append(.target(name: "SonyAFVision", dependencies: ["SonyAFKit"]))

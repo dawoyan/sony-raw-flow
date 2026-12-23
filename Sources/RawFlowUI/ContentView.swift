@@ -11,6 +11,7 @@ import ExportKit
 import Analysis
 import SonyAFKit
 import SonyAFVision
+import SmartCull
 
 @MainActor private enum DebugLog {
     private static let actionsKey = "RawFlow.debug.recentActions.v1"
@@ -771,6 +772,8 @@ private struct LargePreview: View {
     @State private var actualSize = false
     @State private var adjustment = PreviewAdjustment()
     @State private var adjustmentHistory: [PreviewAdjustment] = []
+    @State private var focusDiagnostics: FocusDiagnostics?
+    @State private var dismissedFocusReview = false
     var body: some View {
         VStack {
             HStack { Text(item.url.lastPathComponent).lineLimit(1); Spacer(); if let onDevelop { Button("Develop", action: onDevelop) }; Button("Close") { dismiss() }.keyboardShortcut(.cancelAction) }
@@ -802,6 +805,17 @@ private struct LargePreview: View {
                     if let imageAnalysis { Text("Detected by image analysis: \(imageAnalysis.relationship.rawValue)") }
                     Spacer()
                 }.font(.caption)
+                if let diagnostics = focusDiagnostics {
+                    HStack {
+                        Text("Region: \(diagnostics.selection.primary.source.rawValue)")
+                        if let score = diagnostics.sharpness { Text("Full-resolution sharpness: \(score, specifier: "%.1f")") }
+                        if case .review(let reasons) = diagnostics.decision, !dismissedFocusReview {
+                            Text("Review: \(reasons.map(\.rawValue).joined(separator: ", "))")
+                            Button("Dismiss") { dismissedFocusReview = true }
+                        }
+                        Spacer()
+                    }.font(.caption)
+                }
                 HStack {
                     Text([af.info.model, af.info.lens].compactMap { $0 }.joined(separator: " · "))
                     if let sharpness = imageAnalysis?.focusSharpness { Text("Focus sharpness: \(sharpness, specifier: "%.1f")") }
@@ -811,7 +825,7 @@ private struct LargePreview: View {
             }
         }.padding().frame(minWidth: 700, minHeight: 500).background(Color(nsColor: .darkGray))
         .task(id: item.id) {
-            image = nil; fullImage = nil; af = nil; imageAnalysis = nil; loaded = false; actualSize = false
+            image = nil; fullImage = nil; af = nil; imageAnalysis = nil; focusDiagnostics = nil; dismissedFocusReview = false; loaded = false; actualSize = false
             let preview = await Task.detached(priority: .userInitiated) { loadPreview(url: item.url, scope: item.scope, bookmark: item.bookmark, maxSize: 2400) }.value
             guard !Task.isCancelled else { return }
             image = preview; loaded = true
@@ -824,6 +838,11 @@ private struct LargePreview: View {
             let value = await metadata
             guard !Task.isCancelled else { return }
             af = value.0; imageAnalysis = value.1
+            if let full {
+                let diagnostics = await Task.detached(priority: .utility) { analyzeFullResolutionFocus(full, af: value.0, analysis: value.1) }.value
+                guard !Task.isCancelled else { return }
+                focusDiagnostics = diagnostics
+            }
         }
     }
     private var focusOutsideCrop: Bool {
@@ -898,6 +917,37 @@ private func loadAFPreview(_ item: PreviewItem) -> (SonyAFResult, FocusImageAnal
     let af = SonyAFReader.read(url: url)
     let analysis = try? FocusAnalyzer.analyze(url: url, focusPoint: af.info.focusPoint?.value, orientation: af.info.orientation ?? 1)
     return (af, analysis)
+}
+
+private struct FocusDiagnostics {
+    let selection: RegionSelection
+    let sharpness: Double?
+    let decision: AFDecision
+}
+private func analyzeFullResolutionFocus(_ image: NSImage, af: SonyAFResult, analysis: FocusImageAnalysis?) -> FocusDiagnostics? {
+    guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+    let orientedPoint: AFValue<AFPoint>? = af.info.focusPoint.flatMap { value in
+        AFCoordinateMapper.map(value.value, orientation: af.info.orientation ?? 1).map { AFValue($0, rawValues: value.rawValues, sourceTag: value.sourceTag, confidence: value.confidence) }
+    }
+    let eyes = analysis?.eyes.map(\.rect) ?? [], faces = analysis?.faces ?? []
+    let selection = FocusRegionSelector.select(sony: orientedPoint, eyes: eyes, faces: faces, saliency: nil)
+    func sharpness(_ rect: AFRect) -> Double? {
+        let cx = Int((rect.x+rect.width/2)*Double(cg.width)), cy = Int((rect.y+rect.height/2)*Double(cg.height))
+        let w = min(512, max(3, Int(rect.width*Double(cg.width)))), h = min(512, max(3, Int(rect.height*Double(cg.height))))
+        let x = max(0,min(cg.width-w,cx-w/2)), y = max(0,min(cg.height-h,cy-h/2))
+        guard w <= cg.width, h <= cg.height, let patch = cg.cropping(to: CGRect(x: x,y: y,width: w,height: h)) else { return nil }
+        var pixels = [UInt8](repeating: 0, count: w*h)
+        let success = pixels.withUnsafeMutableBytes { bytes in
+            guard let context = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            context.interpolationQuality = .none; context.draw(patch, in: CGRect(x: 0,y: 0,width: w,height: h)); return true
+        }
+        return success ? FullResolutionSharpness.measure(pixels: pixels, width: w, height: h) : nil
+    }
+    let primary = sharpness(selection.primary.rect)
+    let eye = selection.nearbyEye.flatMap { sharpness($0.rect) }
+    let face = faces.first.flatMap(sharpness)
+    let decision = CullDecision.evaluate(selection: selection, sonyConfidence: af.info.focusPoint?.confidence, focusOffFace: analysis?.relationship == .focusOffFace, hasFace: !faces.isEmpty, focusSharpness: primary, faceSharpness: face, eyeSharpness: eye)
+    return FocusDiagnostics(selection: selection, sharpness: primary, decision: decision)
 }
 
 private let fullResolutionCache: NSCache<NSURL, NSImage> = {
