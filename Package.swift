@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .executable(name: "RawFlow", targets: ["RawFlowApp"]),
+        .executable(name: "rawflow-look", targets: ["RawLookCLI"]),
         .library(name: "Core", targets: ["Core"]),
         .library(name: "Catalog", targets: ["Catalog"]),
         .library(name: "Imaging", targets: ["Imaging"]),
@@ -24,6 +25,7 @@ let package = Package(
         .target(name: "ExportKit", dependencies: ["Core", "Catalog", "Imaging"]),
         .target(name: "RawFlowUI", dependencies: ["Core", "Catalog", "Imaging", "Analysis", "ImportKit", "ExportKit", .product(name: "SonyAFKit", package: "SonyAFKit"), .product(name: "SonyAFVision", package: "SonyAFKit"), .product(name: "SmartCull", package: "SonyAFKit")]),
         .executableTarget(name: "RawFlowApp", dependencies: ["RawFlowUI", "Catalog"]),
+        .executableTarget(name: "RawLookCLI", dependencies: ["Core", "Imaging"]),
         .testTarget(name: "CoreTests", dependencies: ["Core", "Catalog", "ImportKit", "Imaging", "ExportKit", "Analysis"])
     ]
 )

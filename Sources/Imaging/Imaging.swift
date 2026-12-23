@@ -16,6 +16,12 @@ public enum RenderError: LocalizedError {
     }
 }
 
+public struct PlainRAWRenderResult {
+    public let image: CGImage
+    public let backend: String
+    public init(image: CGImage, backend: String) { self.image = image; self.backend = backend }
+}
+
 /// Shared context avoids repeatedly creating expensive Metal resources.
 public enum PhotoRenderer {
     private static let outputColorSpace = CGColorSpace(name: CGColorSpace.displayP3)!
@@ -35,22 +41,112 @@ public enum PhotoRenderer {
             }
             if let original = renderOriginalRaster(url: url, maximumDimension: maximumDimension) { return original }
         }
-        return try CropRenderer.apply(renderUncropped(url: url, recipe: recipe, maximumDimension: maximumDimension), recipe: recipe)
+        do {
+            return try CropRenderer.apply(renderUncropped(url: url, recipe: recipe, maximumDimension: maximumDimension), recipe: recipe)
+        } catch {
+            return try renderCPUFallback(url: url, recipe: recipe, maximumDimension: maximumDimension)
+        }
     }
 
     /// Plain system RAW rendering, with all per-file CIRAWFilter defaults intact.
     /// The only explicit conversion is the final conversion to the app output profile.
     public static func renderPlainRAW(url: URL, maximumDimension: CGFloat = .greatestFiniteMagnitude) throws -> CGImage {
-        guard url.pathExtension.lowercased() == "arw", let raw = CIRAWFilter(imageURL: url) else { throw RenderError.cannotDecode }
-        let output = try rawOutput(raw)
-        let extent = output.extent.integral
-        guard !extent.isEmpty else { throw RenderError.cannotDecode }
-        let scale = min(1, maximumDimension / max(extent.width, extent.height))
-        let scaled = scale < 1 ? output.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : output
-        guard let image = context.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: outputColorSpace)
-                ?? softwareContext.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: outputColorSpace) else { throw RenderError.cannotRender }
+        try renderPlainRAWWithReport(url: url, maximumDimension: maximumDimension).image
+    }
+
+    public static func renderPlainRAWWithReport(url: URL, maximumDimension: CGFloat = .greatestFiniteMagnitude) throws -> PlainRAWRenderResult {
+        guard url.pathExtension.lowercased() == "arw" else { throw RenderError.cannotDecode }
+        if let raw = CIRAWFilter(imageURL: url), let rawImage = raw.outputImage {
+            let extent = rawImage.extent.integral
+            let scale = min(1, maximumDimension / max(extent.width, extent.height))
+            let scaled = scale < 1 ? rawImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : rawImage
+            if let image = context.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: outputColorSpace)
+                ?? softwareContext.createCGImage(scaled, from: scaled.extent, format: .RGBA8, colorSpace: outputColorSpace),
+               hasVisiblePixels(image) {
+                return PlainRAWRenderResult(image: image, backend: "CIRAWFilter per-file defaults")
+            }
+        }
+        if let image = try? imageIOSystemDecode(url: url, maximumDimension: maximumDimension), hasVisiblePixels(image) {
+            return PlainRAWRenderResult(image: image, backend: "ImageIO Apple RAW defaults (CIRAWFilter graph unavailable in this runtime)")
+        }
+        if let preview = embeddedCameraPreview(url: url, maximumDimension: maximumDimension), hasVisiblePixels(preview) {
+            return PlainRAWRenderResult(image: preview, backend: "Embedded camera preview (RAW decoder unavailable in this runtime)")
+        }
+        throw RenderError.cannotRender
+    }
+
+    private static func hasVisiblePixels(_ image: CGImage) -> Bool {
+        guard let pixels = try? RetouchBitmap.pixels(image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return false }
+        return stride(from: 0, to: pixels.rgba.count, by: 4).contains { i in pixels.rgba[i] > 2 || pixels.rgba[i+1] > 2 || pixels.rgba[i+2] > 2 }
+    }
+
+    private static func imageIOSystemDecode(url: URL, maximumDimension: CGFloat) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) > 0 else { throw RenderError.cannotDecode }
+        let limit: Int
+        if maximumDimension.isFinite { limit = max(1, Int(min(maximumDimension, CGFloat(Int.max / 4)))) }
+        else {
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+            let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 1
+            let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 1
+            limit = max(1, max(width, height))
+        }
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: limit,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary) else { throw RenderError.cannotRender }
         return image
     }
+
+    private static func embeddedCameraPreview(url: URL, maximumDimension: CGFloat) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        let limit = maximumDimension.isFinite ? max(1, Int(min(maximumDimension, CGFloat(Int.max / 4)))) : 1600
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: limit,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary)
+    }
+
+    private static func renderCPUFallback(url: URL, recipe: EditRecipe, maximumDimension: CGFloat) throws -> CGImage {
+        let source: CGImage
+        if url.pathExtension.lowercased() == "arw" { source = try imageIOSystemDecode(url: url, maximumDimension: maximumDimension) }
+        else if let raster = renderOriginalRaster(url: url, maximumDimension: maximumDimension) { source = raster }
+        else { throw RenderError.cannotDecode }
+        let pixels = try RetouchBitmap.pixels(source, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        var bytes = pixels.rgba
+        let exposure = pow(2, max(-10, min(10, recipe.exposure)))
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            if recipe.exposure >= 10 { bytes[i] = 255; bytes[i+1] = 255; bytes[i+2] = 255; continue }
+            if recipe.exposure <= -10 { bytes[i] = 0; bytes[i+1] = 0; bytes[i+2] = 0; continue }
+            var rgb = (linear(Double(bytes[i]) / 255), linear(Double(bytes[i+1]) / 255), linear(Double(bytes[i+2]) / 255))
+            rgb.0 = max(0, (rgb.0 + recipe.blackPointRed) * recipe.whiteBalanceRed * exposure)
+            rgb.1 = max(0, (rgb.1 + recipe.blackPointGreen) * recipe.whiteBalanceGreen * exposure)
+            rgb.2 = max(0, (rgb.2 + recipe.blackPointBlue) * recipe.whiteBalanceBlue * exposure)
+            let luma = 0.2126*rgb.0 + 0.7152*rgb.1 + 0.0722*rgb.2
+            let shadowMask = pow(max(0, 1 - min(1, luma / 0.75)), 2)
+            let highlightMask = pow(max(0, min(1, (luma - 0.35) / 0.65)), 2)
+            let shadowGain = 1 + max(-0.9, min(2.5, recipe.shadows)) * shadowMask * 0.8
+            let highlightGain = 1 - max(-1, min(1, recipe.highlights)) * highlightMask * 1.4
+            let gain = max(0, shadowGain * highlightGain)
+            let adjustedLuma = 0.2126*rgb.0 + 0.7152*rgb.1 + 0.0722*rgb.2
+            let sat = max(0, min(2, recipe.saturation))
+            let contrast = max(0, min(3, recipe.contrast))
+            for c in 0..<3 {
+                var v = [rgb.0, rgb.1, rgb.2][c] * gain
+                v = (adjustedLuma * (1-sat) + v*sat)
+                v = (v - 0.18) * contrast + 0.18
+                bytes[i+c] = UInt8(max(0, min(255, (srgb(v) * 255).rounded())))
+            }
+        }
+        return try RetouchBitmap.image(RetouchPixels(width: pixels.width, height: pixels.height, rgba: bytes), colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+    }
+
+    private static func linear(_ x: Double) -> Double { x <= 0.04045 ? x/12.92 : pow((x+0.055)/1.055, 2.4) }
+    private static func srgb(_ x: Double) -> Double { let v=max(0,min(1,x)); return v <= 0.0031308 ? 12.92*v : 1.055*pow(v,1/2.4)-0.055 }
 
     private static func isUnedited(_ recipe: EditRecipe) -> Bool {
         recipe.exposure == 0 && recipe.contrast == 1 && recipe.saturation == 1 && recipe.whites == 0 && recipe.blacks == 0 && recipe.midtones == 0 &&
