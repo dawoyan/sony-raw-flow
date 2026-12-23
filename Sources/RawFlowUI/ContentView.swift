@@ -1352,8 +1352,11 @@ private struct DevelopView: View {
     @State private var maskMode: MaskShape?
     @State private var retouchMode: RetouchMode?
     @State private var pendingRetouch: [RetouchStroke] = []
-    @State private var previousRetouch: [RetouchStroke]?
-    @State private var retouchBrushSize = 0.035
+    @State private var editHistory = EditHistory()
+    @State private var sliderHistoryStart: EditRecipe?
+    @State private var pendingRedo: [RetouchStroke] = []
+    @State private var suppressHistoryFor: EditRecipe?
+    @State private var retouchBrushSize = 0.006
     @State private var retouchHardness = 0.65
     @State private var retouchStrength = 1.0
     @State private var retouchDonorID: UUID?
@@ -1387,6 +1390,10 @@ private struct DevelopView: View {
                     .keyboardShortcut("z", modifiers: [.shift]).help("Zoom rectangle (Shift-Z)")
                 if developZoomTool { Text("Drag to zoom; Esc exits").font(.caption) }
                 Button { updateDevelopViewport { $0.fit() } } label: { Text("Fit") }
+                Button("Undo") { undoDevelop() }.keyboardShortcut("z", modifiers: .command)
+                    .disabled(pendingRetouch.isEmpty && !editHistory.canUndo).help("Undo the last edit or painted stroke")
+                Button("Redo") { redoDevelop() }.keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(pendingRedo.isEmpty && !editHistory.canRedo).help("Redo the last undone edit or stroke")
                 if renderer.isRendering { ProgressView().controlSize(.small); Text("Rendering edits…").font(.caption) }
                 else if developViewport?.isFit == false && !renderer.displayedFullResolution { Text("Full resolution unavailable").font(.caption) }
                 if initialized {
@@ -1411,7 +1418,7 @@ private struct DevelopView: View {
                                 Image(nsImage: rendered).resizable().interpolation(current.scale > 2 ? .none : .high)
                                     .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
                                 if retouchMode != nil, !showOriginal {
-                                    RetouchDrawingOverlay(strokes: $pendingRetouch, brushSize: retouchBrushSize, hardness: retouchHardness, strength: retouchStrength)
+                                    RetouchDrawingOverlay(strokes: $pendingRetouch, brushSize: retouchBrushSize, hardness: retouchHardness, strength: retouchStrength, onStrokeAdded: { pendingRedo.removeAll() })
                                         .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
                                 } else if let mode = maskMode, !showOriginal {
                                     MaskDrawingOverlay(shape: mode) { points in
@@ -1478,12 +1485,16 @@ private struct DevelopView: View {
                     Divider()
                     Text("Heal and remove").font(.headline)
                     HStack {
+                        Button("Undo") { undoDevelop() }.disabled(pendingRetouch.isEmpty && !editHistory.canUndo)
+                        Button("Redo") { redoDevelop() }.disabled(pendingRedo.isEmpty && !editHistory.canRedo)
+                    }
+                    HStack {
                         Button("Heal brush") { selectRetouchMode(.heal) }.tint(retouchMode == .heal ? .orange : .accentColor)
                         Button("Remove object") { selectRetouchMode(.remove) }.tint(retouchMode == .remove ? .orange : .accentColor)
                     }
                     if retouchMode != nil {
                         Text("Paint the area in red, then apply. The source photo is never changed.").font(.caption).foregroundStyle(.secondary)
-                        retouchSlider("Brush size", value: $retouchBrushSize, range: 0.005...0.16)
+                        retouchBrushSizeControl
                         retouchSlider("Edge hardness", value: $retouchHardness, range: 0...1)
                         retouchSlider("Strength", value: $retouchStrength, range: 0...1)
                         Picker("Sample", selection: $retouchDonorID) {
@@ -1501,15 +1512,12 @@ private struct DevelopView: View {
                         }
                         HStack {
                             Button(retouchMode == .heal ? "Apply heal" : "Remove painted area") { applyRetouch() }.disabled(pendingRetouch.isEmpty)
-                            Button("Clear mask") { pendingRetouch.removeAll() }.disabled(pendingRetouch.isEmpty)
-                            Button("Close brush") { retouchMode = nil; pendingRetouch.removeAll() }
+                            Button("Clear mask") { pendingRedo.append(contentsOf: pendingRetouch.reversed()); pendingRetouch.removeAll() }.disabled(pendingRetouch.isEmpty)
+                            Button("Close brush") { retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll() }
                         }
                     }
-                    if previousRetouch != nil {
-                        Button("Undo last retouch") { if let previousRetouch { recipe.retouchStrokes = previousRetouch; self.previousRetouch = nil } }
-                    }
                     if !recipe.retouchStrokes.isEmpty {
-                        Button("Remove all retouch edits") { previousRetouch = recipe.retouchStrokes; recipe.retouchStrokes = [] }
+                        Button("Remove all retouch edits") { recipe.retouchStrokes = [] }
                     }
                     Divider()
                     Text("Starting looks").font(.headline)
@@ -1600,8 +1608,19 @@ private struct DevelopView: View {
         }
         .frame(minWidth: 850, minHeight: 650)
         .onAppear {
-            do { recipe = try asset.recipe(); initialized = true }
-            catch { saveError = "Could not read this photo’s saved settings: \(error.localizedDescription)" }
+            do {
+                let saved = try asset.recipe()
+                suppressHistoryFor = saved == recipe ? nil : saved
+                recipe = saved; initialized = true
+            } catch { saveError = "Could not read this photo’s saved settings: \(error.localizedDescription)" }
+        }
+        .onChange(of: recipe) { oldValue, newValue in
+            if let suppressed = suppressHistoryFor {
+                suppressHistoryFor = nil
+                if suppressed == newValue { return }
+            }
+            guard initialized, sliderHistoryStart == nil, oldValue != newValue else { return }
+            editHistory.record(previous: oldValue)
         }
         .onChange(of: RenderKey(assetID: asset.id, recipe: recipe, original: showOriginal, initialized: initialized, fullResolution: developViewport?.isFit == false), initial: true) { _, key in
             guard key.initialized else { return }
@@ -1622,9 +1641,37 @@ private struct DevelopView: View {
         } message: { Text(saveError ?? "") }
     }
 
+    private func undoDevelop() {
+        if let stroke = pendingRetouch.popLast() { pendingRedo.append(stroke); return }
+        guard let previous = editHistory.undo(current: recipe) else { return }
+        suppressHistoryFor = previous; recipe = previous
+    }
+    private func redoDevelop() {
+        if let stroke = pendingRedo.popLast() { pendingRetouch.append(stroke); return }
+        guard let next = editHistory.redo(current: recipe) else { return }
+        suppressHistoryFor = next; recipe = next
+    }
     private func selectRetouchMode(_ mode: RetouchMode) {
         maskMode = nil; showOriginal = false; retouchMode = mode
-        retouchBrushSize = mode == .heal ? 0.035 : 0.08
+        retouchBrushSize = mode == .heal ? 0.006 : 0.08
+    }
+    private var retouchBrushSizeControl: some View {
+        let minimum = 0.0005, maximum = 0.16
+        let sourceWidth: Double = developSourceGeometry?.sensorSize.width ?? Double(renderer.image?.size.width ?? 0)
+        let sourceHeight: Double = developSourceGeometry?.sensorSize.height ?? Double(renderer.image?.size.height ?? 0)
+        let shortSide = min(sourceWidth, sourceHeight)
+        let position = Binding<Double>(get: {
+            log(max(minimum,retouchBrushSize)/minimum) / log(maximum/minimum)
+        }, set: { retouchBrushSize = minimum * pow(maximum/minimum, $0) })
+        return VStack(alignment: .leading) {
+            HStack {
+                Text("Brush size")
+                Spacer()
+                Text(shortSide > 0 ? "\(max(1,Int((retouchBrushSize*shortSide).rounded()))) px" : "—")
+                    .monospacedDigit().help("Approximate diameter in original image pixels")
+            }
+            Slider(value: position, in: 0...1).accessibilityLabel("Brush size")
+        }
     }
     private func retouchSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
         VStack(alignment: .leading) {
@@ -1636,7 +1683,7 @@ private struct DevelopView: View {
         guard !pendingRetouch.isEmpty else { return }
         let donor = retouchDonorID.flatMap { id in assets.first { $0.id == id } }
         if retouchDonorID != nil && donor == nil { saveError = "The selected source photo is no longer available."; return }
-        previousRetouch = recipe.retouchStrokes
+        pendingRedo.removeAll()
         let additions = pendingRetouch.map { stroke -> RetouchStroke in
             var value = stroke
             value.donorURL = donor?.sourceURL; value.donorBookmark = donor?.bookmark
@@ -1777,7 +1824,13 @@ private struct DevelopView: View {
                 value.wrappedValue = newValue
                 DebugLog.record("Develop \(title): \(String(format: "%.2f", newValue))", key: "slider-\(title)")
                 if showOriginal { showOriginal = false }
-            }), in: range).accessibilityLabel(title)
+            }), in: range, onEditingChanged: { editing in
+                if editing { sliderHistoryStart = recipe }
+                else if let start = sliderHistoryStart {
+                    sliderHistoryStart = nil
+                    if start != recipe { editHistory.record(previous: start); suppressHistoryFor = recipe }
+                }
+            }).accessibilityLabel(title)
             if !range.contains(value.wrappedValue) {
                 Text("Saved value is outside the usual range; moving the slider changes it.").font(.caption).foregroundStyle(.secondary)
             }
@@ -1797,7 +1850,9 @@ private struct DevelopView: View {
             let nextRecipe = try photo.recipe()
             showOriginal = false
             beforeBeautify = nil; beautifyMessage = ""; photoExportMessage = ""; maskMode = nil
-            retouchMode = nil; pendingRetouch.removeAll(); previousRetouch = nil; retouchDonorID = nil
+            retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll(); retouchDonorID = nil
+            editHistory.clear(); sliderHistoryStart = nil
+            suppressHistoryFor = nextRecipe == recipe ? nil : nextRecipe
             asset = photo; recipe = nextRecipe
             DebugLog.record("Develop photo: \(photo.filename)")
         } catch { saveError = "Could not read this photo’s settings: \(error.localizedDescription)" }
@@ -1814,7 +1869,9 @@ private enum RetouchMode { case heal, remove }
 private struct RetouchDrawingOverlay: View {
     @Binding var strokes: [RetouchStroke]
     let brushSize: Double, hardness: Double, strength: Double
+    let onStrokeAdded: () -> Void
     @State private var current: [MaskPoint] = []
+    @State private var hoverPoint: CGPoint?
     var body: some View {
         GeometryReader { geometry in
             Canvas { context, _ in
@@ -1833,9 +1890,19 @@ private struct RetouchDrawingOverlay: View {
                 }
                 for stroke in strokes { draw(stroke.points, size: stroke.size) }
                 draw(current, size: brushSize)
+                if let point = hoverPoint {
+                    let diameter = max(1, brushSize*min(geometry.size.width, geometry.size.height))
+                    let circle = Path(ellipseIn: CGRect(x: point.x-diameter/2, y: point.y-diameter/2, width: diameter, height: diameter))
+                    context.stroke(circle, with: .color(.black.opacity(0.9)), lineWidth: 3)
+                    context.stroke(circle, with: .color(.white), lineWidth: 1)
+                }
             }
             .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase { case .active(let location): hoverPoint = location; case .ended: hoverPoint = nil }
+            }
             .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                hoverPoint = value.location
                 let p = MaskPoint(x: min(1,max(0,value.location.x/max(1,geometry.size.width))), y: min(1,max(0,value.location.y/max(1,geometry.size.height))))
                 if current.count < 10_000 {
                     if let last = current.last {
@@ -1843,7 +1910,7 @@ private struct RetouchDrawingOverlay: View {
                     } else { current.append(p) }
                 }
             }.onEnded { _ in
-                if !current.isEmpty { strokes.append(RetouchStroke(points: current, size: brushSize, hardness: hardness, strength: strength)) }
+                if !current.isEmpty { strokes.append(RetouchStroke(points: current, size: brushSize, hardness: hardness, strength: strength)); onStrokeAdded() }
                 current.removeAll()
             })
             .accessibilityLabel("Paint the area to heal or remove")

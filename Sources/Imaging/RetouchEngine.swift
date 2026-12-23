@@ -66,14 +66,40 @@ public enum RetouchEngine {
             (dx,dy) = try automaticOffset(input, mask: mask, bounds: (minX,minY,maxX,maxY), radius: radius)
         }
         let source = donor?.rgba ?? input.rgba
+        // Match the source patch's tone to the unpainted boundary. This keeps
+        // texture while reducing obvious light/dark seams around small repairs.
+        let correction = donor == nil ? boundaryCorrection(target: input.rgba, source: source, mask: mask, width: w, height: h, bounds: (minX,minY,maxX,maxY), dx: dx, dy: dy) : [0, 0, 0]
         var out = input
         for y in minY...maxY { try Task.checkCancellation(); for x in minX...maxX {
             let alpha = Double(mask[y*w+x])/255*stroke.strength
             guard alpha > 0 else { continue }
             let dst = (y*w+x)*4, src = ((y+dy)*w+x+dx)*4
-            for c in 0..<3 { out.rgba[dst+c] = UInt8(clamping: Int((Double(input.rgba[dst+c])*(1-alpha)+Double(source[src+c])*alpha).rounded())) }
+            for c in 0..<3 {
+                let adjusted = min(255,max(0,Double(source[src+c])+correction[c]))
+                out.rgba[dst+c] = UInt8(clamping: Int((Double(input.rgba[dst+c])*(1-alpha)+adjusted*alpha).rounded()))
+            }
         } }
         return out
+    }
+    private static func boundaryCorrection(target: [UInt8], source: [UInt8], mask: [UInt8], width: Int, height: Int, bounds: (Int,Int,Int,Int), dx: Int, dy: Int) -> [Double] {
+        let (minX,minY,maxX,maxY) = bounds
+        let step = max(1,max(maxX-minX+1,maxY-minY+1)/80)
+        var differences = [[Double]](repeating: [], count: 3)
+        func sample(_ x: Int, _ y: Int) {
+            let sx = x+dx, sy = y+dy
+            guard x >= 0, x < width, y >= 0, y < height, sx >= 0, sx < width, sy >= 0, sy < height,
+                  mask[y*width+x] == 0 else { return }
+            let a = (y*width+x)*4, b = (sy*width+sx)*4
+            for c in 0..<3 { differences[c].append(Double(target[a+c])-Double(source[b+c])) }
+        }
+        for x in stride(from: minX, through: maxX, by: step) { sample(x,minY-1); sample(x,maxY+1) }
+        for y in stride(from: minY, through: maxY, by: step) { sample(minX-1,y); sample(maxX+1,y) }
+        return differences.map { values in
+            guard !values.isEmpty else { return 0 }
+            let sorted = values.sorted()
+            // Avoid extreme adjustments from mismatched scenes.
+            return max(-48,min(48,sorted[sorted.count/2]))
+        }
     }
     private static func automaticOffset(_ image: RetouchPixels, mask: [UInt8], bounds: (Int,Int,Int,Int), radius: Double) throws -> (Int,Int) {
         let (minX,minY,maxX,maxY) = bounds, w = image.width, h = image.height

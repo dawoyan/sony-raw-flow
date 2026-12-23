@@ -109,6 +109,20 @@ final class RetouchTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(EditRecipe.self, from: JSONEncoder().encode(recipe)).retouchStrokes, [stroke])
         XCTAssertTrue(try JSONDecoder().decode(EditRecipe.self, from: Data("{}".utf8)).retouchStrokes.isEmpty)
     }
+    func testEditHistoryUndoRedoAndNewEditClearsRedo() {
+        var history = EditHistory(), first = EditRecipe(), second = first
+        second.exposure = 1
+        history.record(previous: first)
+        XCTAssertEqual(history.undo(current: second), first)
+        XCTAssertTrue(history.canRedo)
+        XCTAssertEqual(history.redo(current: first), second)
+        XCTAssertTrue(history.canUndo)
+        XCTAssertEqual(history.undo(current: second), first)
+        first.contrast = 1.1
+        history.record(previous: first)
+        XCTAssertFalse(history.canRedo)
+    }
+
     func testAutomaticHealingSamplesNearbyWithoutChangingOutside() throws {
         let w = 31, h = 31
         var rgba = [UInt8](repeating: 255, count: w*h*4)
@@ -121,6 +135,22 @@ final class RetouchTests: XCTestCase {
         XCTAssertEqual(Array(result.rgba[0..<4]), Array(original.rgba[0..<4]))
         XCTAssertEqual(original.rgba[(15*w+15)*4], 0)
     }
+    func testAutomaticHealMatchesSurroundingToneOnGradient() throws {
+        let w = 51, h = 51
+        var rgba = [UInt8](repeating: 255, count: w*h*4)
+        for y in 0..<h { for x in 0..<w {
+            let value = UInt8(40+x+y), i = (y*w+x)*4
+            rgba[i] = value; rgba[i+1] = value; rgba[i+2] = value
+        } }
+        let expected = rgba[(25*w+25)*4]
+        for y in 24...26 { for x in 24...26 { for c in 0..<3 { rgba[(y*w+x)*4+c] = 250 } } }
+        let input = try RetouchPixels(width: w,height: h,rgba: rgba)
+        let stroke = RetouchStroke(points: [MaskPoint(x: 0.5,y: 0.5)], size: 0.13, hardness: 1, strength: 1)
+        let healed = try RetouchEngine.apply(stroke, to: input)
+        XCTAssertEqual(Double(healed.rgba[(25*w+25)*4]), Double(expected), accuracy: 1)
+        XCTAssertEqual(healed.rgba[0], input.rgba[0])
+    }
+
     func testAsymmetricBitmapCoordinatesRoundTrip() throws {
         let pixels = try RetouchPixels(width: 2, height: 2, rgba: [
             255,0,0,255, 0,255,0,255,
@@ -129,6 +159,15 @@ final class RetouchTests: XCTestCase {
         let image = try RetouchBitmap.image(pixels)
         let roundTrip = try RetouchBitmap.pixels(image)
         XCTAssertEqual(roundTrip.rgba, pixels.rgba)
+    }
+
+    func testBitmapRetainsWideGamutProfileAndPixels() throws {
+        let pixels = try RetouchPixels(width: 2,height: 2,rgba: [20,30,40,255, 60,70,80,255, 100,110,120,255, 130,140,150,255])
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let image = try RetouchBitmap.image(pixels, colorSpace: space)
+        let roundTrip = try RetouchBitmap.pixels(image, colorSpace: space)
+        XCTAssertEqual(roundTrip.rgba, pixels.rgba)
+        XCTAssertEqual(image.colorSpace?.name, space.name)
     }
 
     func testDonorReplacementAndStrength() throws {

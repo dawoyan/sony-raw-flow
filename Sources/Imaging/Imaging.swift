@@ -143,7 +143,8 @@ public enum PhotoRenderer {
         }
         guard let result = context.createCGImage(output, from: output.extent) ?? softwareContext.createCGImage(output, from: output.extent) else { throw RenderError.cannotRender }
         guard !recipe.retouchStrokes.isEmpty else { return result }
-        var pixels = try RetouchBitmap.pixels(result)
+        let retouchColorSpace = result.colorSpace?.model == .rgb ? result.colorSpace : CGColorSpace(name: CGColorSpace.sRGB)
+        var pixels = try RetouchBitmap.pixels(result, colorSpace: retouchColorSpace)
         var donors: [URL: RetouchPixels] = [:]
         for stroke in recipe.retouchStrokes {
             try Task.checkCancellation()
@@ -161,13 +162,13 @@ public enum PhotoRenderer {
                     let donorImage = try render(url: resolved, recipe: donorRecipe, maximumDimension: maximumDimension)
                     let baseAspect = Double(result.width)/Double(result.height), donorAspect = Double(donorImage.width)/Double(donorImage.height)
                     guard abs(baseAspect/donorAspect - 1) < 0.01 else { throw RetouchError.donorSizeMismatch }
-                    let prepared = try RetouchBitmap.pixels(donorImage, width: result.width, height: result.height)
+                    let prepared = try RetouchBitmap.pixels(donorImage, width: result.width, height: result.height, colorSpace: retouchColorSpace)
                     donors[donorURL] = prepared; donorPixels = prepared
                 }
             }
             pixels = try RetouchEngine.apply(stroke, to: pixels, donor: donorPixels)
         }
-        return try RetouchBitmap.image(pixels)
+        return try RetouchBitmap.image(pixels, colorSpace: retouchColorSpace)
     }
     /// Positive values brighten their tonal range; negative values darken it.
     static func tonalCoefficients(highlight: Double, shadow: Double) -> [CGFloat] {
