@@ -18,6 +18,28 @@ final class AnimalDetailTests: XCTestCase {
         XCTAssertNil(NeutralCast.measure(width: 40, height: 40, rgba: flat([20, 40, 200])), "A blue object is not a cast")
     }
 
+    func testFurAndBackgroundShareTheColorCorrection() throws {
+        // A blue wall on the left half, warmer white fur on the right.
+        var rgba: [UInt8] = []
+        for _ in 0..<40 { for x in 0..<40 { rgba += x < 24 ? [158, 150, 169, 255] : [160, 150, 152, 255] } }
+        let mask = SubjectMaskAdjustment(width: 40, height: 40, mask: Data((0..<1600).map { index -> UInt8 in index % 40 < 24 ? 0 : 255 }))
+        let wall = try XCTUnwrap(NeutralCast.measure(width: 40, height: 40, rgba: rgba))
+        let both = try XCTUnwrap(NeutralCast.measure(width: 40, height: 40, rgba: rgba, animal: mask))
+        XCTAssertLessThan(both.blueToGreen, wall.blueToGreen)
+        XCTAssertGreaterThan(both.blueGain, wall.blueGain)
+        XCTAssertLessThan(both.blueGain, 1)
+    }
+
+    func testDullFurIsBrightened() throws {
+        var middle = [Int](repeating: 0, count: 64); middle[30] = 100
+        let light = try XCTUnwrap(AutoLightSuggestion.estimate(histogram: middle))
+        let mask = SubjectMaskAdjustment(width: 1, height: 1, mask: Data([255]), exposure: 0)
+        let suggestion = AutoEnhanceResult(light: light, subject: mask, whiteBalance: nil)
+        var recipe = EditRecipe()
+        suggestion.applyingAnimal(to: &recipe, animal: AnimalDetail(count: 1, eyes: [], mask: mask, cast: nil, headroom: 1.5))
+        XCTAssertEqual(try XCTUnwrap(recipe.subjectMask).exposure, 0.4, accuracy: 1e-9)
+    }
+
     func testEyeAreasFollowTheSizeOfTheHead() {
         let near = AnimalDetail.eyeRegions(left: CGPoint(x: 0.5, y: 0.5), right: CGPoint(x: 0.62, y: 0.5), nose: nil, aspect: 1.5)
         let far = AnimalDetail.eyeRegions(left: CGPoint(x: 0.5, y: 0.5), right: CGPoint(x: 0.52, y: 0.5), nose: nil, aspect: 1.5)

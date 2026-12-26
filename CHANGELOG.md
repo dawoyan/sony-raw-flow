@@ -4,6 +4,13 @@ Notable changes to RawFlow, newest first. Earlier work is recorded in the git hi
 
 ## Unreleased
 
+### 2026-12-26: Animal look refinements
+
+**Status:** builds, and checked in the app on the same cat. The test totals for this build are not recorded here.
+
+- The color correction now counts the fur as well as the background. Correcting by a blue wall alone gave a white cat a slight yellow tint.
+- Dull fur is brightened a little. White fur is still kept from washing out.
+
 ### 2026-12-26: Cats and dogs
 
 **Status:** builds, and the Animal look was checked in the app on one cat and one dog. The test totals for this build are not recorded here.

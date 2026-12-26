@@ -40,7 +40,7 @@ public struct AnimalDetail: Sendable {
         }
         let mask = (try? SubjectVision.detect(in: image))?.mask
         let histogram = mask.flatMap { ToneDiagnostics.subjectHistogram(image, mask: $0) }
-        return AnimalDetail(count: count, eyes: eyes, mask: mask, cast: NeutralCast.measure(image), headroom: histogram.map { exposureRoom($0) } ?? 0.5)
+        return AnimalDetail(count: count, eyes: eyes, mask: mask, cast: NeutralCast.measure(image, animal: mask), headroom: histogram.map { exposureRoom($0) } ?? 0.5)
     }
 
     /// Eye areas sized from the head, so a distant animal does not get its whole face brightened.
@@ -84,9 +84,10 @@ extension AutoEnhanceResult {
             recipe.whiteBalanceRed = cast.redGain; recipe.whiteBalanceGreen = 1; recipe.whiteBalanceBlue = cast.blueGain
         }
         animal.enhance(in: &recipe)
-        // White fur must not wash out.
+        // Lift dull fur until its brightest parts look bright, but never let white fur wash out.
         if var mask = recipe.subjectMask {
-            mask.exposure = min(mask.exposure, max(0, animal.headroom - recipe.exposure))
+            let room = max(0, animal.headroom - recipe.exposure)
+            mask.exposure = min(max(mask.exposure, min(0.4, room - 0.55)), room)
             recipe.subjectMask = mask
         }
     }
