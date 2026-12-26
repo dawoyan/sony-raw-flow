@@ -164,6 +164,8 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     public var faceBrightness: Double = 0
     public var eyeClarity: Double = 0
     public var eyeLight: Double = 0
+    public var teethRegions: [FaceRegion] = []
+    public var teethWhitening: Double = 0
     public var cornerExposure: Double = 0
     public var localExposure: Double = 0
     public var maskFeather: Double = 0.25
@@ -184,7 +186,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, exposure, contrast, saturation, whites, blacks, midtones, blackPointRed, blackPointGreen, blackPointBlue, whiteBalanceRed, whiteBalanceGreen, whiteBalanceBlue, dehaze, hueSaturation, toneCurve, subjectMask, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, eyeLight, cornerExposure, localExposure, maskFeather, lightingMask, localColor, retouchStrokes, cleanPortrait, crop, straighten
+        case version, exposure, contrast, saturation, whites, blacks, midtones, blackPointRed, blackPointGreen, blackPointBlue, whiteBalanceRed, whiteBalanceGreen, whiteBalanceBlue, dehaze, hueSaturation, toneCurve, subjectMask, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, eyeLight, teethRegions, teethWhitening, cornerExposure, localExposure, maskFeather, lightingMask, localColor, retouchStrokes, cleanPortrait, crop, straighten
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -221,6 +223,8 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         faceBrightness = try c.decodeIfPresent(Double.self, forKey: .faceBrightness) ?? 0
         eyeClarity = try c.decodeIfPresent(Double.self, forKey: .eyeClarity) ?? 0
         eyeLight = try c.decodeIfPresent(Double.self, forKey: .eyeLight) ?? 0
+        teethRegions = try c.decodeIfPresent([FaceRegion].self, forKey: .teethRegions) ?? []
+        teethWhitening = try c.decodeIfPresent(Double.self, forKey: .teethWhitening) ?? 0
         cornerExposure = try c.decodeIfPresent(Double.self, forKey: .cornerExposure) ?? 0
         localExposure = try c.decodeIfPresent(Double.self, forKey: .localExposure) ?? 0
         maskFeather = try c.decodeIfPresent(Double.self, forKey: .maskFeather) ?? 0.25

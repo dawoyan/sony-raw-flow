@@ -16,6 +16,8 @@ final class CoreTests: XCTestCase {
         recipe.noiseReduction = 0.5
         recipe.faceBrightness = 0.2
         recipe.eyeClarity = 0.3
+        recipe.teethWhitening = 0.5
+        recipe.teethRegions = [FaceRegion(x: 0.3, y: 0.3, width: 0.06, height: 0.02)]
         recipe.eyeRegions = [FaceRegion(x: 0.3, y: 0.4, width: 0.05, height: 0.03)]
         recipe.faceRegions = [FaceRegion(x: 0.2, y: 0.3, width: 0.25, height: 0.3)]
         let decoded = try JSONDecoder().decode(EditRecipe.self, from: JSONEncoder().encode(recipe))
@@ -41,6 +43,8 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(recipe.noiseReduction, 0)
         XCTAssertEqual(recipe.faceBrightness, 0)
         XCTAssertTrue(recipe.eyeRegions.isEmpty)
+        XCTAssertTrue(recipe.teethRegions.isEmpty)
+        XCTAssertEqual(recipe.teethWhitening, 0)
         XCTAssertEqual(recipe.faceSmoothing, 0)
         XCTAssertEqual(recipe.cornerExposure, 0)
         XCTAssertEqual(recipe.localExposure, 0)
@@ -302,6 +306,22 @@ final class DevelopDirectionTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(value, last); last = value
             }
         } }
+    }
+    func testContrastKeepsShadowDetailAndToneOrder() {
+        func output(_ x: Double, _ c: Double) -> Double { x * pow(2, ToneAdjustment.contrastStops(luminance: x, contrast: c)) }
+        // The old formula turned this dark tone black at a contrast of only 1.03.
+        XCTAssertGreaterThan(output(0.01, 1.05), 0.0085)
+        XCTAssertLessThan(output(0.05, 1.3), 0.05)
+        XCTAssertGreaterThan(output(0.4, 1.3), 0.4)
+        XCTAssertEqual(output(0.18, 1.5), 0.18, accuracy: 1e-9)
+        XCTAssertEqual(output(1, 1.5), 1, accuracy: 1e-6)
+        for c in [0.4, 0.5, 0.8, 1, 1.2, 1.5, 1.8] {
+            var last = 0.0
+            for step in 1...400 {
+                let value = output(4 * pow(Double(step) / 400, 3), c)
+                XCTAssertGreaterThanOrEqual(value, last, "Contrast \(c)"); last = value
+            }
+        }
     }
     func testExposureScaleRoundTrips() {
         for percent in [-100.0, -40, 0, 15, 100] {

@@ -102,6 +102,9 @@ public struct ContentView: View {
     @State private var libraryStatus = ""
     @State private var selectedAssetID: UUID?
     @State private var librarySelection = FilmstripSelection()
+    @State private var collapsedGroups: Set<String> = []
+    /// Changes when the grid should bring the selected photo into view.
+    @State private var gridScrollRequest = 0
     @State private var libraryFilter = "All"
     @State private var searchText = ""
     @AppStorage("RawFlow.library.thumbnailSize") private var thumbnailSize: Double = 160
@@ -148,11 +151,11 @@ public struct ContentView: View {
                 onStopBatch: { portraitBatchQueue.removeAll() }) { lastPhoto in finishPortraitDevelop(lastPhoto) }.id(asset.id)
         } else {
         NavigationSplitView {
-            List {
-                Button { showImporter = false } label: { Label("Library", systemImage: "photo.on.rectangle") }.disabled(busy)
-                Button { chooseSource() } label: { Label("Import folder…", systemImage: "square.and.arrow.down") }
-                    .disabled(busy)
-            }.navigationTitle("RawFlow").frame(minWidth: 180)
+            LibrarySidebar(assets: assets, selectedID: selectedAssetID, selection: librarySelection.ids, busy: busy, collapsed: $collapsedGroups,
+                           onShowLibrary: { showImporter = false }, onImport: { chooseSource() },
+                           onClick: { asset, flags, order in clickSidebar(asset, modifiers: flags, order: order) },
+                           onOpen: { openFromSidebar($0) }, menuItems: { libraryMenu($0) })
+                .navigationTitle("RawFlow").frame(minWidth: 240).navigationSplitViewColumnWidth(min: 240, ideal: 270, max: 420)
         } detail: {
             Group {
                 if showImporter { importView }
@@ -277,19 +280,26 @@ public struct ContentView: View {
         else if !libraryStatus.isEmpty { Text(libraryStatus).foregroundStyle(.secondary).lineLimit(1) }
     }
     private var libraryGrid: some View {
-        ScrollViewReader { scroller in
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: thumbnailSize), spacing: 10)], spacing: 10) {
-                ForEach(visibleAssets, id: \.id) { asset in
-                    libraryCell(asset)
+        // The grid once kept the narrow width of its first layout, leaving half the window empty.
+        // GeometryReader always takes the space on offer, and the grid follows it.
+        GeometryReader { area in
+            ScrollViewReader { scroller in
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: thumbnailSize), spacing: 10)], spacing: 10) {
+                        ForEach(visibleAssets, id: \.id) { asset in
+                            libraryCell(asset)
+                        }
+                    }.frame(maxWidth: .infinity)
                 }
+                .frame(width: area.size.width, height: area.size.height)
+                .onAppear { scrollGrid(scroller) }
+                .onChange(of: gridScrollRequest) { _, _ in scrollGrid(scroller) }
             }
         }
-        .onAppear {
-            guard let id = selectedAssetID else { return }
-            DispatchQueue.main.async { scroller.scrollTo(id, anchor: .center) }
-        }
-        }
+    }
+    private func scrollGrid(_ scroller: ScrollViewProxy) {
+        guard let id = selectedAssetID else { return }
+        DispatchQueue.main.async { scroller.scrollTo(id, anchor: .center) }
     }
     private func libraryCell(_ asset: CatalogAsset) -> some View {
         let background: Color = selectedAssetID == asset.id ? Color.accentColor.opacity(0.4) : Color(nsColor: .controlBackgroundColor)
@@ -381,9 +391,32 @@ public struct ContentView: View {
         else if modifiers.contains(.control) || modifiers.contains(.command) { librarySelection.toggle(asset.id, open: open, selectable: ids) }
         else { librarySelection.clear(); selectedAssetID = asset.id }
     }
+    /// The sidebar lists every photo, so a click can land on one the current filter hides.
+    private func clickSidebar(_ asset: CatalogAsset, modifiers: NSEvent.ModifierFlags, order: [UUID]) {
+        guard !(busy && showImporter) else { return }
+        showImporter = false
+        let selecting = !modifiers.intersection([.shift, .control, .command]).isEmpty
+        if !visibleAssets.contains(where: { $0.id == asset.id }) { libraryFilter = "All"; searchText = "" }
+        if selecting {
+            // Bulk actions use the grid's photos, so a range skips any that are filtered out.
+            let shown = Set(visibleAssets.map(\.id)), ids = order.filter { shown.contains($0) }
+            let open = selectedAssetID ?? asset.id
+            if modifiers.contains(.shift) { librarySelection.extend(to: asset.id, open: open, selectable: ids) }
+            else { librarySelection.toggle(asset.id, open: open, selectable: ids) }
+        } else {
+            librarySelection.clear(); selectedAssetID = asset.id
+            gridScrollRequest += 1
+        }
+    }
+    private func openFromSidebar(_ asset: CatalogAsset) {
+        guard !busy else { return }
+        if !visibleAssets.contains(where: { $0.id == asset.id }) { libraryFilter = "All"; searchText = "" }
+        showImporter = false
+        openForEditing(asset)
+    }
     private func libraryMenu(_ asset: CatalogAsset) -> [ClickMenuItem] {
         let ids = librarySelection.targets(for: asset.id)
-        let photos = visibleAssets.filter { ids.contains($0.id) }
+        let photos = ids.count > 1 ? visibleAssets.filter { ids.contains($0.id) } : [asset]
         return [ClickMenuItem(title: "Preview", action: { openPreview(asset) }),
                 ClickMenuItem(title: "Develop", isEnabled: !busy, action: { developAsset = asset }),
                 ClickMenuItem(title: "Clean Portrait", isEnabled: !busy, action: { startCleanPortrait = true; developAsset = asset }),
@@ -1072,18 +1105,21 @@ private struct PhotoStatusLines: View {
     }
 }
 
-private struct Thumbnail: View {
+struct Thumbnail: View {
     let url: URL
     let source: URL?
     let bookmark: Data?
+    var height: CGFloat = 105
+    var maxSize = 240
     @State private var image: NSImage?
     var body: some View {
         Group {
             if let image { Image(nsImage: image).resizable().scaledToFit() }
-            else { Image(systemName: "photo").resizable().scaledToFit().padding(32).foregroundStyle(.secondary) }
-        }.frame(maxWidth: .infinity).frame(height: 105).task(id: url) {
+            else { Image(systemName: "photo").resizable().scaledToFit().padding(height * 0.3).foregroundStyle(.secondary) }
+        }.frame(maxWidth: .infinity).frame(height: height).task(id: url) {
+            let size = maxSize
             image = await Task.detached(priority: .utility) {
-                loadPreview(url: url, scope: source, bookmark: bookmark, maxSize: 240)
+                loadPreview(url: url, scope: source, bookmark: bookmark, maxSize: size)
             }.value
         }
     }
@@ -1603,7 +1639,8 @@ private struct DevelopView: View {
     @State private var subjectMaskBrushMode = false
     @State private var subjectMaskBrushIncludes = true
     @State private var subjectMaskBrushDiameter = 0.08
-    @State private var eyeBrushMode = false
+    @State private var faceWorking = false
+    @State private var faceMessage = ""
     @State private var toneAnalysis: ToneAnalysis?
     @State private var selectedToneWarning: ToneWarningKind?
     @State private var toneAnalysisGeneration = UUID()
@@ -1785,9 +1822,6 @@ private struct DevelopView: View {
             SubjectMaskDrawingOverlay(diameter: subjectMaskBrushDiameter, include: subjectMaskBrushIncludes) { points in
                 if let current = recipe.subjectMask { recipe.subjectMask = SubjectMaskBrush.apply(current, points: points, diameter: subjectMaskBrushDiameter, include: subjectMaskBrushIncludes) }
             }.frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
-        } else if eyeBrushMode, showsWhole {
-            EyeRegionDrawingOverlay { region in recipe.eyeRegions.append(region) }
-                .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
         } else if let mode = maskMode, showsWhole {
             MaskDrawingOverlay(shape: mode) { points in
                 recipe.lightingMask = LightingMask(shape: mode, points: points)
@@ -1819,6 +1853,7 @@ private struct DevelopView: View {
         VStack(alignment: .leading, spacing: 12) {
             developRating
             autoSection
+            faceSection
             toneDiagnosticsSection
             Divider()
             exportSection
@@ -1868,16 +1903,6 @@ private struct DevelopView: View {
                     Text("Whites \(recipe.whites, format: .number.precision(.fractionLength(2)))")
                 }.font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                 Text("Drag left to darken, right to brighten. For clipped whites, drag the right line left.").font(.caption2).foregroundStyle(.secondary)
-                if !eyeBrushMode {
-                    Button("Select eyes to brighten") { beginEyeSelection() }
-                } else {
-                    Text("Draw around each eye, then select Done.").font(.caption2).foregroundStyle(.orange)
-                    Button("Done selecting eyes") { eyeBrushMode = false }
-                }
-                if !recipe.eyeRegions.isEmpty {
-                    control("Eye light", value: $recipe.eyeLight, range: 0...2, defaultValue: 0)
-                    Button("Clear eye selections") { recipe.eyeRegions = []; recipe.eyeLight = 0; recipe.eyeClarity = 0 }
-                }
                 if toneAnalysis.warnings.isEmpty { Text("No tone warnings").font(.caption).foregroundStyle(.secondary) }
                 ForEach(toneAnalysis.warnings, id: \.self) { warning in
                     Button(warning.title) { selectedToneWarning = selectedToneWarning == warning ? nil : warning }
@@ -2040,12 +2065,67 @@ private struct DevelopView: View {
             if !autoLightMessage.isEmpty { Text(autoLightMessage).font(.caption).foregroundStyle(.secondary) }
         }
     }
+    private var faceSection: some View {
+        DevelopSection("Face", icon: "face.smiling", id: "face", initiallyExpanded: true) {
+            HStack {
+                Button { enhanceFaces() } label: { Label("Enhance faces", systemImage: "sparkles") }
+                    .disabled(faceWorking || !initialized)
+                    .help("Finds faces, eyes and teeth on this Mac and improves them gently")
+                if faceWorking { ProgressView().controlSize(.small) }
+            }
+            if !faceMessage.isEmpty { Text(faceMessage).font(.caption).foregroundStyle(.secondary) }
+            if !recipe.faceRegions.isEmpty { control("Skin smoothing", value: $recipe.faceSmoothing, range: 0...0.6, defaultValue: 0) }
+            if !recipe.eyeRegions.isEmpty {
+                control("Eye light", value: $recipe.eyeLight, range: 0...2, defaultValue: 0)
+                control("Eye clarity", value: $recipe.eyeClarity, range: 0...1, defaultValue: 0)
+            }
+            if !recipe.teethRegions.isEmpty { control("Teeth whitening", value: $recipe.teethWhitening, range: 0...1, defaultValue: 0) }
+            if !recipe.faceRegions.isEmpty || !recipe.eyeRegions.isEmpty || !recipe.teethRegions.isEmpty {
+                Button("Remove face edits") { removeFaceEdits() }
+            }
+        }
+    }
+    private func removeFaceEdits() {
+        var next = recipe
+        next.faceRegions = []; next.faceSmoothing = 0; next.faceBrightness = 0
+        next.eyeRegions = []; next.eyeLight = 0; next.eyeClarity = 0
+        next.teethRegions = []; next.teethWhitening = 0
+        recipe = next; faceMessage = ""
+    }
+    private func enhanceFaces() {
+        guard !faceWorking else { return }
+        faceWorking = true; faceMessage = "Finding faces, eyes and teeth…"
+        let requestID = asset.id, url = asset.sourceURL, bookmark = asset.bookmark
+        Task {
+            let detail = await Task.detached(priority: .userInitiated) { () -> PortraitDetail? in
+                var stale = false
+                let resolved = bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? url
+                let access = resolved.startAccessingSecurityScopedResource()
+                defer { if access { resolved.stopAccessingSecurityScopedResource() } }
+                guard let image = try? PhotoRenderer.render(url: resolved, recipe: EditRecipe(), maximumDimension: 1600) else { return nil }
+                return PortraitDetail.detect(in: image)
+            }.value
+            faceWorking = false
+            guard asset.id == requestID else { faceMessage = ""; return }
+            guard let detail else { faceMessage = "No face was found in this photo."; return }
+            var next = recipe
+            detail.enhanceFaces(in: &next, smoothing: 0.25)
+            recipe = next; showOriginal = false
+            faceMessage = Self.faceSummary(detail)
+        }
+    }
+    private static func faceSummary(_ detail: PortraitDetail) -> String {
+        let faces = detail.faces.count == 1 ? "1 face" : "\(detail.faces.count) faces"
+        return detail.teeth.isEmpty ? "Improved \(faces). No visible teeth were found." : "Improved \(faces), including eyes and teeth."
+    }
     private var presetSection: some View {
         DevelopSection("Presets", icon: "camera.filters", id: "presets") {
             HStack {
-                Button("Portrait") { applyLook("Portrait") }
+                Button("Portrait") { autoLight(portrait: true) }.disabled(autoLightWorking || !initialized)
+                    .help("Measures this photo as AI Auto does, then corrects skin color, softens skin and clears the eyes")
                 Button("Landscape") { applyLook("Landscape") }
                 Button("B&W") { applyLook("B&W") }
+                if autoLightWorking { ProgressView().controlSize(.small) }
             }
             HStack {
                 Button("iPhone") { applyLook("iPhone") }
@@ -2191,7 +2271,7 @@ private struct DevelopView: View {
             portraitDraft = SubjectMaskAdjustment(width: subject.width, height: subject.height,
                 mask: restored ?? Data(repeating: 0, count: subject.width * subject.height), feather: 0)
         }
-        cropMode = false; subjectMaskBrushMode = false; retouchMode = nil; maskMode = nil; eyeBrushMode = false
+        cropMode = false; subjectMaskBrushMode = false; retouchMode = nil; maskMode = nil
         showOriginal = false; portraitSubjectPickMode = false; portraitToggleMode = false; portraitProtectBrushMode = false; portraitBrushMode = true; updateDevelopViewport { $0.fit() }
         portraitMessage = "Paint unwanted background in red, then choose Preview cleanup. Keep clear of the green subject and a small margin around it."
     }
@@ -2233,7 +2313,7 @@ private struct DevelopView: View {
 
     private func choosePortraitSubject() {
         portraitPreview = nil
-        cropMode = false; subjectMaskBrushMode = false; retouchMode = nil; maskMode = nil; eyeBrushMode = false
+        cropMode = false; subjectMaskBrushMode = false; retouchMode = nil; maskMode = nil
         portraitBrushMode = false; portraitSubjectPickMode = true; showOriginal = false
         updateDevelopViewport { $0.fit() }
         portraitMessage = "Click the person or animal to protect."
@@ -2299,21 +2379,13 @@ private struct DevelopView: View {
                 maskAdjustmentControl("Subject texture", keyPath: \.texture, range: 0...1, defaultValue: 0)
                 maskAdjustmentControl("Subject clarity", keyPath: \.clarity, range: 0...1, defaultValue: 0)
                 HStack {
-                    Button("Paint mask") { leavePortraitTools(); subjectMaskBrushMode = true; subjectMaskBrushIncludes = true; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
-                    Button("Erase mask") { leavePortraitTools(); subjectMaskBrushMode = true; subjectMaskBrushIncludes = false; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
+                    Button("Paint mask") { leavePortraitTools(); subjectMaskBrushMode = true; subjectMaskBrushIncludes = true; maskMode = nil; retouchMode = nil }
+                    Button("Erase mask") { leavePortraitTools(); subjectMaskBrushMode = true; subjectMaskBrushIncludes = false; maskMode = nil; retouchMode = nil }
                 }
                 control("Mask brush size", value: $subjectMaskBrushDiameter, range: 0.01...0.3, defaultValue: 0.08)
                 if subjectMaskBrushMode { Button("Done correcting mask") { subjectMaskBrushMode = false } }
                 Button("Remove subject mask") { recipe.subjectMask = nil; subjectMaskBrushMode = false }
             }
-            if !eyeBrushMode { Button(recipe.eyeRegions.isEmpty ? "Select eyes to brighten" : "Add eye area") { beginEyeSelection() } }
-            else { Button("Done selecting eyes") { eyeBrushMode = false } }
-            if !recipe.eyeRegions.isEmpty {
-                control("Eye Light", value: $recipe.eyeLight, range: 0...2, defaultValue: 0)
-                control("Eye clarity", value: $recipe.eyeClarity, range: 0...1, defaultValue: 0)
-                Button("Clear eye regions") { recipe.eyeRegions = []; recipe.eyeLight = 0; recipe.eyeClarity = 0 }
-            }
-            if eyeBrushMode { Text("Draw around each eye, then select Done and raise Eye Light.").font(.caption).foregroundStyle(.secondary) }
             control("Corners", value: $recipe.cornerExposure, range: -1...1, defaultValue: 0)
             Text("Negative darkens the edges; positive lightens them.").font(.caption).foregroundStyle(.secondary)
             Button("Linear gradient") { leavePortraitTools(); cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .linearGradient; showOriginal = false }
@@ -2399,7 +2471,7 @@ private struct DevelopView: View {
     private var displayRecipe: EditRecipe {
         var whole = recipe
         if let portraitPreview { whole.cleanPortrait = portraitPreview }
-        guard cropMode || retouchMode != nil || maskMode != nil || eyeBrushMode || portraitBrushMode || portraitSubjectPickMode else { return whole }
+        guard cropMode || retouchMode != nil || maskMode != nil || portraitBrushMode || portraitSubjectPickMode else { return whole }
         whole.crop = nil; whole.straighten = 0
         return whole
     }
@@ -2416,7 +2488,7 @@ private struct DevelopView: View {
     private func beginCrop() {
         guard initialized else { return }
         leavePortraitTools()
-        retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll(); maskMode = nil; eyeBrushMode = false
+        retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll(); maskMode = nil
         showOriginal = false; developZoomTool = false; cropMode = true
         cropStart = (recipe, editHistory)
         updateDevelopViewport { $0.fit() }
@@ -2524,12 +2596,12 @@ private struct DevelopView: View {
         }
         chosenCrop = nil; cropMode = false; cropStart = nil; cropRatio = .free
         sliderHistoryStart = nil; maskMode = nil; retouchMode = nil
-        subjectMaskBrushMode = false; eyeBrushMode = false; whiteBalancePickMode = false
+        subjectMaskBrushMode = false; whiteBalancePickMode = false
         leavePortraitTools()
         portraitPreview = nil; portraitSubject = nil; portraitDraft = nil; portraitCandidates = []; portraitSelected = []; portraitMessage = ""
         pendingRetouch.removeAll(); pendingRedo.removeAll()
         beforeBeautify = nil; beforeAutoLight = nil
-        beautifyMessage = ""; autoLightMessage = ""
+        beautifyMessage = ""; autoLightMessage = ""; faceMessage = ""
         hazeCastSuggestion = nil; hazeCastBaseRecipe = nil; hazeCastMessage = ""
         showOriginal = false
     }
@@ -2745,7 +2817,6 @@ private struct DevelopView: View {
     private func applyLook(_ look: String) {
         var next = EditRecipe()
         switch look {
-        case "Portrait": next.contrast = 1.05; next.shadows = 0.15; next.temperature = 250; next.vibrance = 0.12; next.sharpening = 0.15
         case "Landscape": next.contrast = 1.12; next.highlights = 0.15; next.shadows = 0.12; next.vibrance = 0.25; next.sharpening = 0.3
         case "B&W": next.saturation = 0; next.contrast = 1.15; next.sharpening = 0.2
         case "iPhone": next.contrast = 1.06; next.shadows = 0.18; next.vibrance = 0.16; next.temperature = 120
@@ -2768,31 +2839,51 @@ private struct DevelopView: View {
         restored.whiteBalanceRed = previous.whiteBalanceRed; restored.whiteBalanceGreen = previous.whiteBalanceGreen; restored.whiteBalanceBlue = previous.whiteBalanceBlue
         restored.temperature = previous.temperature; restored.tint = previous.tint; restored.vibrance = previous.vibrance; restored.saturation = previous.saturation
         restored.hueSaturation = previous.hueSaturation; restored.subjectMask = previous.subjectMask
+        restored.faceRegions = previous.faceRegions; restored.faceSmoothing = previous.faceSmoothing
+        restored.eyeRegions = previous.eyeRegions; restored.eyeLight = previous.eyeLight; restored.eyeClarity = previous.eyeClarity
+        restored.teethRegions = previous.teethRegions; restored.teethWhitening = previous.teethWhitening
         recipe = restored; beforeAutoLight = nil; autoLightMessage = "Auto undone."
     }
 
-    private func autoLight() {
+    private func autoLight(portrait: Bool = false) {
         guard !autoLightWorking else { return }
         autoLightWorking = true
         autoLightMessage = "Analyzing photo and subject on this Mac…"
         let requestID = asset.id, url = asset.sourceURL, bookmark = asset.bookmark
         let startingRecipe = recipe
         Task {
-            let suggestion = await Task.detached(priority: .userInitiated) { () -> AutoEnhanceResult? in
+            let analysis = await Task.detached(priority: .userInitiated) { () -> (result: AutoEnhanceResult, detail: PortraitDetail?)? in
                 var stale = false
                 let resolved = bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? url
                 let access = resolved.startAccessingSecurityScopedResource()
                 defer { if access { resolved.stopAccessingSecurityScopedResource() } }
                 guard let image = try? PhotoRenderer.render(url: resolved, recipe: EditRecipe(), maximumDimension: 1200) else { return nil }
-                return AutoEnhanceResult.estimate(image)
+                guard let result = AutoEnhanceResult.estimate(image) else { return nil }
+                return (result, PortraitDetail.detect(in: image))
             }.value
             autoLightWorking = false
             guard asset.id == requestID else { return }
-            guard recipe == startingRecipe else { autoLightMessage = "Edits changed during analysis. Try Auto again."; return }
-            guard let suggestion else { autoLightMessage = "Could not analyze this photo."; return }
+            guard recipe == startingRecipe else { autoLightMessage = "Edits changed during analysis. Try again."; return }
+            guard let analysis else { autoLightMessage = "Could not analyze this photo."; return }
+            let suggestion = analysis.result
+            if portrait {
+                // Like the other looks, this replaces current adjustments; Undo restores them.
+                var next = EditRecipe()
+                next.crop = recipe.crop; next.straighten = recipe.straighten; next.cleanPortrait = recipe.cleanPortrait
+                suggestion.applyingPortrait(to: &next, detail: analysis.detail)
+                beforeAutoLight = nil
+                recipe = next
+                showOriginal = false
+                autoLightMessage = analysis.detail == nil ? "Portrait applied; no face was found, so only light and color changed." : "Portrait applied: light, skin, eyes and any visible teeth."
+                return
+            }
             beforeAutoLight = recipe
             var updated = recipe
             suggestion.applying(to: &updated)
+            // Eyes and teeth only; face edits made earlier are kept.
+            if let detail = analysis.detail, updated.faceRegions.isEmpty, updated.eyeRegions.isEmpty {
+                detail.enhanceFaces(in: &updated, smoothing: 0)
+            }
             recipe = updated
             showOriginal = false
             if startingRecipe.subjectMask != nil {
@@ -2883,19 +2974,15 @@ private struct DevelopView: View {
             switch result {
             case .success(let detected):
                 recipe.subjectMask = detected.mask
-                recipe.eyeRegions = detected.animalEyeRegions
-                recipe.eyeLight = 0; recipe.eyeClarity = 0
-                subjectMaskMessage = detected.animalEyeRegions.isEmpty ? "Subject mask ready. Animal eyes were not returned; use Paint eye area." : "Subject mask ready. Detected animal eye regions; Eye Light is off."
+                if !detected.animalEyeRegions.isEmpty {
+                    recipe.eyeRegions = detected.animalEyeRegions
+                    recipe.eyeLight = 0; recipe.eyeClarity = 0
+                }
+                subjectMaskMessage = detected.animalEyeRegions.isEmpty ? "Subject mask ready." : "Subject mask ready. Animal eyes were found; raise Eye light under Face."
                 showOriginal = false
             case .failure(let error): subjectMaskMessage = error.localizedDescription
             }
         }
-    }
-
-    private func beginEyeSelection() {
-        cropMode = false; subjectMaskBrushMode = false; retouchMode = nil
-        leavePortraitTools()
-        maskMode = nil; eyeBrushMode = true; showOriginal = false
     }
 
     private func localColorControl(_ title: String, keyPath: WritableKeyPath<LocalColorAdjustment, Double>, range: ClosedRange<Double>, defaultValue: Double) -> some View {
@@ -2958,7 +3045,7 @@ private struct DevelopView: View {
             let nextRecipe = try photo.recipe()
             showOriginal = false
             hazeCastSuggestion = nil; hazeCastBaseRecipe = nil; hazeCastMessage = ""
-            beforeBeautify = nil; beforeAutoLight = nil; autoLightMessage = ""; beautifyMessage = ""; photoExportMessage = ""; maskMode = nil
+            beforeBeautify = nil; beforeAutoLight = nil; autoLightMessage = ""; beautifyMessage = ""; photoExportMessage = ""; faceMessage = ""; maskMode = nil
             retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll(); retouchDonorID = nil
             portraitBrushMode = false; portraitSubjectPickMode = false; portraitPreview = nil; portraitSubject = nil; portraitDraft = nil; portraitCandidates = []; portraitSelected = []; portraitMessage = ""
             editHistory.clear(); sliderHistoryStart = nil

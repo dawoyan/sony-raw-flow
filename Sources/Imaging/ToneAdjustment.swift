@@ -24,6 +24,35 @@ enum ToneAdjustment {
         return min(gainScale, max(-14, shadowStops + highlightStops))
     }
 
+    /// Contrast as a change in stops around mid-gray. It eases off towards black and white, so dark
+    /// hair keeps its detail; adding contrast to linear values pushed those tones below zero.
+    static func contrastStops(luminance: Double, contrast: Double) -> Double {
+        let middle = log2(0.18), white = -middle
+        let distance = log2(max(luminance, pow(2, -14))) - middle
+        let amount = 1.6 * max(-0.6, min(0.6, contrast - 1))
+        // Both halves have a slope of one at mid-gray, and never more, so tones keep their order.
+        if distance < 0 { return amount * 2 * tanh(distance / 2) }
+        return distance < white ? amount * white / Double.pi * sin(Double.pi * distance / white) : 0
+    }
+
+    static func applyContrast(_ image: CIImage, contrast: Double) throws -> CIImage {
+        guard contrast != 1 else { return image }
+        let index = try toneIndex(image)
+        let gain = try lookup(index, nodeLuminances.map { pow(2, contrastStops(luminance: $0, contrast: contrast) - gainScale) })
+        return try brighten(image, gain: gain).cropped(to: image.extent)
+    }
+
+    private static var nodeLuminances: [Double] {
+        (0..<nodes).map { ceiling * pow(Double($0) / Double(nodes - 1), 4) }
+    }
+    /// A fourth root spreads the lookup's steps evenly over the tones.
+    private static func toneIndex(_ image: CIImage) throws -> CIImage {
+        let clamp = CIFilter.colorClamp(); clamp.inputImage = try luminance(image, scale: 1 / ceiling)
+        clamp.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0); clamp.maxComponents = CIVector(x: 1, y: 1, z: 1, w: 1)
+        let root = CIFilter.gammaAdjust(); root.inputImage = clamp.outputImage; root.power = 0.25
+        return try result(root.outputImage)
+    }
+
     /// Exposure still to apply after `applied` stops, ending in pure white or black.
     static func expose(_ image: CIImage, stops: Double, applied: Double) throws -> CIImage {
         var output = image
@@ -48,14 +77,8 @@ enum ToneAdjustment {
         guard highlights != 0 || shadows != 0 else { return image }
         let extent = image.extent
         let gray = try luminance(image, scale: 1)
-        // A fourth root spreads the lookup's steps evenly over the tones.
-        let clamp = CIFilter.colorClamp(); clamp.inputImage = try luminance(image, scale: 1 / ceiling)
-        clamp.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0); clamp.maxComponents = CIVector(x: 1, y: 1, z: 1, w: 1)
-        let root = CIFilter.gammaAdjust(); root.inputImage = clamp.outputImage; root.power = 0.25
-        let index = try result(root.outputImage)
-        let changes = (0..<nodes).map { node -> Double in
-            stops(luminance: ceiling * pow(Double(node) / Double(nodes - 1), 4), highlights: highlights, shadows: shadows)
-        }
+        let index = try toneIndex(image)
+        let changes = nodeLuminances.map { stops(luminance: $0, highlights: highlights, shadows: shadows) }
         let gain = try lookup(index, changes.map { pow(2, $0 - gainScale) })
         let colored = try brighten(image, gain: gain)
         guard shadows > 0 else { return colored.cropped(to: extent) }

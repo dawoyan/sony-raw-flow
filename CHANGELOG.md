@@ -4,6 +4,38 @@ Notable changes to RawFlow, newest first. Earlier work is recorded in the git hi
 
 ## Unreleased
 
+### 2026-12-26: Portrait look and contrast
+
+**Status:** `swift test` passed (99 tests, 0 failures, 6 skipped). Portrait was checked in the app on a dark portrait, and Enhance faces on a group photo with one open smile.
+
+#### Changed
+
+- The Portrait look measures each photo as AI Auto does, then finds the faces. It removes a blue tint from skin, softens skin slightly, clears the eyes, and limits brightening so faces do not wash out. It used the same fixed values for every photo and never raised exposure, so dark portraits stayed dark.
+- AI Auto also brightens eyes and whitens visible teeth when it finds a face. Face edits you already made are kept.
+- New Face panel: **Enhance faces** finds faces, eyes and teeth in one click. Sliders for skin smoothing, eye light, eye clarity and teeth whitening adjust the result, and one button removes it.
+- Teeth whitening only acts between open lips, and only on tooth-colored pixels.
+- Contrast keeps detail in dark and bright areas. Even a small increase used to turn dark hair and clothes black. This covers the Contrast slider, subject and local contrast, and every look that uses contrast.
+- Finding a subject mask no longer clears eye edits.
+- **Photos already edited with contrast will look somewhat different**, usually with lighter shadows. Saved values are unchanged.
+
+#### Removed
+
+- Drawing around eyes by hand. Eyes are found automatically. Eye areas drawn earlier still work.
+
+### 2026-12-26: Library layout and sidebar
+
+**Status:** `swift test` passed (99 tests, 0 failures, 6 skipped). The full-width grid, date groups, collapsing, click-to-select and wider sidebar were checked in the app.
+
+#### Added
+
+- The sidebar lists every imported photo with a small thumbnail, rating and flag. Group by date taken, date imported, folder, file type or rating, and sort by newest, oldest, name or highest rated. Groups open and close, one at a time or all together. Grouping and sort are remembered; which groups are closed is remembered until RawFlow quits.
+- Clicking a photo in the sidebar selects it and scrolls the grid to it, clearing the filter and search if they hide it. Double-click opens Develop. Right-click and Command-, Control- or Shift-click work as in the grid.
+- Tests for grouping and sorting.
+
+#### Fixed
+
+- The Library grid now fills the window. It kept a narrow width and left about half the window empty.
+
 ### 2026-12-26: Clean Portrait review and fixes
 
 Review of the uncommitted Clean Portrait work, followed by fixes for the problems found.

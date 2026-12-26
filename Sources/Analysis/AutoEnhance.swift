@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import Vision
 import Core
 import Imaging
 
@@ -44,5 +45,50 @@ public struct AutoEnhanceResult: Sendable {
         recipe.whiteBalanceGreen = whiteBalance?.1 ?? 1
         recipe.whiteBalanceBlue = whiteBalance?.2 ?? 1
         if recipe.subjectMask == nil, let subject { recipe.subjectMask = subject }
+    }
+
+    /// Auto's measurements, finished for people: natural skin color, softened skin, clearer eyes.
+    /// Without a detected face it stays close to Auto, with a little warmth.
+    public func applyingPortrait(to recipe: inout EditRecipe, detail: PortraitDetail? = nil) {
+        applying(to: &recipe)
+        recipe.contrast = max(recipe.contrast, 1.04)
+        recipe.shadows = max(recipe.shadows, 0.08)
+        recipe.vibrance = 0.08
+        recipe.sharpening = 0.15
+        guard let detail else { recipe.temperature = 200; return }
+        detail.enhanceFaces(in: &recipe, smoothing: 0.25)
+        guard let skin = detail.skin else { return }
+        if skin.blueGain < 1 {
+            recipe.whiteBalanceRed = 1; recipe.whiteBalanceGreen = 1; recipe.whiteBalanceBlue = skin.blueGain
+        }
+        // Brighten the subject only as far as the face allows.
+        if var mask = recipe.subjectMask {
+            mask.exposure = min(mask.exposure, max(0, skin.headroom - recipe.exposure))
+            recipe.subjectMask = mask
+        }
+    }
+}
+
+public struct PortraitDetail: Sendable {
+    public let faces: [FaceRegion]
+    public let eyes: [FaceRegion]
+    public let teeth: [FaceRegion]
+    public let skin: SkinTone?
+
+    /// Gentle eye and teeth settings; every amount has a slider.
+    public func enhanceFaces(in recipe: inout EditRecipe, smoothing: Double) {
+        recipe.faceRegions = faces; recipe.faceSmoothing = smoothing
+        recipe.eyeRegions = eyes
+        recipe.eyeClarity = eyes.isEmpty ? 0 : 0.3; recipe.eyeLight = eyes.isEmpty ? 0 : 0.2
+        recipe.teethRegions = teeth; recipe.teethWhitening = teeth.isEmpty ? 0 : 0.5
+    }
+
+    /// Nil when no face is found. Everything runs on this Mac.
+    public static func detect(in image: CGImage) -> PortraitDetail? {
+        let request = VNDetectFaceLandmarksRequest()
+        guard (try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])) != nil else { return nil }
+        let found = BeautifyAnalyzer.regions(request.results ?? [], aspect: Double(image.width) / Double(max(1, image.height)))
+        guard let main = found.faces.max(by: { $0.width * $0.height < $1.width * $1.height }) else { return nil }
+        return PortraitDetail(faces: found.faces, eyes: found.eyes, teeth: found.teeth, skin: SkinTone.measure(image, face: main))
     }
 }

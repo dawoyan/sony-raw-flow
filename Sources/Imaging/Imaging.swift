@@ -126,11 +126,11 @@ public enum PhotoRenderer {
             let gain = max(0, shadowGain * highlightGain)
             let adjustedLuma = 0.2126*rgb.0 + 0.7152*rgb.1 + 0.0722*rgb.2
             let sat = max(0, min(2, recipe.saturation))
-            let contrast = max(0, min(3, recipe.contrast))
+            let contrastGain = pow(2, ToneAdjustment.contrastStops(luminance: adjustedLuma * gain, contrast: recipe.contrast))
             for c in 0..<3 {
                 var v = [rgb.0, rgb.1, rgb.2][c] * gain
                 v = (adjustedLuma * (1-sat) + v*sat)
-                v = (v - 0.18) * contrast + 0.18
+                v *= contrastGain
                 bytes[i+c] = UInt8(max(0, min(255, (srgb(v) * 255).rounded())))
             }
         }
@@ -148,7 +148,7 @@ public enum PhotoRenderer {
         recipe.highlights == 0 && recipe.shadows == 0 && recipe.temperature == 0 && recipe.tint == 0 && recipe.vibrance == 0 &&
         recipe.sharpening == 0 && recipe.noiseReduction == 0 && recipe.fringeReduction == 0 && recipe.lensCorrection &&
         recipe.faceSmoothing == 0 && recipe.faceRegions.isEmpty && recipe.eyeRegions.isEmpty && recipe.faceBrightness == 0 &&
-        recipe.eyeClarity == 0 && recipe.eyeLight == 0 && recipe.cornerExposure == 0 && recipe.localExposure == 0 &&
+        recipe.eyeClarity == 0 && recipe.eyeLight == 0 && recipe.teethRegions.isEmpty && recipe.teethWhitening == 0 && recipe.cornerExposure == 0 && recipe.localExposure == 0 &&
         recipe.lightingMask == nil && recipe.retouchStrokes.isEmpty && recipe.cleanPortrait == nil && recipe.crop == nil && recipe.straighten == 0
     }
 
@@ -208,10 +208,9 @@ public enum PhotoRenderer {
         var output = colorAdjusted
         if recipe.contrast != 1 || recipe.saturation != 1 {
             let color = CIFilter.colorControls()
-            color.inputImage = output
-            color.contrast = Float(recipe.contrast)
+            color.inputImage = try ToneAdjustment.applyContrast(output, contrast: recipe.contrast)
             color.saturation = Float(recipe.saturation)
-            // Contrast can push dark tones below zero, which later steps would turn into odd colors.
+            // Saturation can push dark tones below zero, which later steps would turn into odd colors.
             let floor = CIFilter.colorClamp(); floor.inputImage = color.outputImage
             floor.minComponents = CIVector(x: 0, y: 0, z: 0, w: 0); floor.maxComponents = CIVector(x: 64, y: 64, z: 64, w: 1)
             guard let clamped = floor.outputImage else { throw RenderError.cannotRender }
@@ -276,6 +275,9 @@ public enum PhotoRenderer {
             let mask = try regionMask(recipe.eyeRegions, bounds: output.extent)
             output = try exposureBlend(output, mask: mask, ev: min(2, recipe.eyeLight))
         }
+        if recipe.teethWhitening > 0 && !recipe.teethRegions.isEmpty {
+            output = try TeethWhitening.apply(output, region: regionMask(recipe.teethRegions, bounds: output.extent), amount: recipe.teethWhitening)
+        }
         if recipe.cornerExposure != 0 {
             let bounds = output.extent
             let gradient = CIFilter.radialGradient()
@@ -295,8 +297,8 @@ public enum PhotoRenderer {
             }
             if let local = recipe.localColor {
                 changed = try ToneAdjustment.apply(changed, highlights: -local.highlights, shadows: local.shadows)
-                let color = CIFilter.colorControls(); color.inputImage = changed
-                color.contrast = Float(local.contrast); color.saturation = Float(local.saturation)
+                let color = CIFilter.colorControls(); color.inputImage = try ToneAdjustment.applyContrast(changed, contrast: local.contrast)
+                color.saturation = Float(local.saturation)
                 guard let adjusted = color.outputImage else { throw RenderError.cannotRender }; changed = adjusted
                 if local.temperature != 0 || local.tint != 0 {
                     let balance = CIFilter.temperatureAndTint(); balance.inputImage = changed
@@ -330,7 +332,7 @@ public enum PhotoRenderer {
                     defer { if access { resolved.stopAccessingSecurityScopedResource() } }
                     guard FileManager.default.isReadableFile(atPath: resolved.path) else { throw RetouchError.donorUnavailable }
                     var donorRecipe = recipe
-                    donorRecipe.retouchStrokes = []; donorRecipe.cleanPortrait = nil; donorRecipe.faceRegions = []; donorRecipe.eyeRegions = []; donorRecipe.lightingMask = nil; donorRecipe.localColor = nil
+                    donorRecipe.retouchStrokes = []; donorRecipe.cleanPortrait = nil; donorRecipe.faceRegions = []; donorRecipe.eyeRegions = []; donorRecipe.teethRegions = []; donorRecipe.lightingMask = nil; donorRecipe.localColor = nil
                     let donorImage = try renderUncropped(url: resolved, recipe: donorRecipe, maximumDimension: maximumDimension)
                     let baseAspect = Double(result.width)/Double(result.height), donorAspect = Double(donorImage.width)/Double(donorImage.height)
                     guard abs(baseAspect/donorAspect - 1) < 0.01 else { throw RetouchError.donorSizeMismatch }

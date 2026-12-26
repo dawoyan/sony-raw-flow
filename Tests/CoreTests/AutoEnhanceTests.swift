@@ -45,6 +45,74 @@ final class AutoEnhanceTests: XCTestCase {
         XCTAssertEqual(histogram[8...11].reduce(0, +), width * height / 2)
     }
 
+    func testPortraitBuildsOnAutoForADarkPhoto() throws {
+        var histogram = [Int](repeating: 0, count: 64); histogram[8] = 100
+        let light = try XCTUnwrap(AutoLightSuggestion.estimate(histogram: histogram))
+        XCTAssertGreaterThan(light.exposure, 0)
+        let subject = SubjectMaskAdjustment(width: 1, height: 1, mask: Data([255]), exposure: 0.6)
+        let suggestion = AutoEnhanceResult(light: light, subject: subject, whiteBalance: (1.02, 1, 0.97))
+        var automatic = EditRecipe(), portrait = EditRecipe()
+        suggestion.applying(to: &automatic)
+        suggestion.applyingPortrait(to: &portrait)
+        XCTAssertEqual(portrait.exposure, automatic.exposure)
+        XCTAssertEqual(portrait.subjectMask, automatic.subjectMask)
+        XCTAssertEqual(portrait.whiteBalanceRed, automatic.whiteBalanceRed)
+        XCTAssertGreaterThanOrEqual(portrait.shadows, automatic.shadows)
+        XCTAssertEqual(portrait.faceSmoothing, 0, "No face was found")
+    }
+
+    func testPortraitCorrectsBlueSkinAndProtectsABrightFace() throws {
+        var histogram = [Int](repeating: 0, count: 64); histogram[8] = 100
+        let light = try XCTUnwrap(AutoLightSuggestion.estimate(histogram: histogram))
+        let subject = SubjectMaskAdjustment(width: 1, height: 1, mask: Data([255]), exposure: 0.8)
+        let suggestion = AutoEnhanceResult(light: light, subject: subject, whiteBalance: nil)
+        let face = FaceRegion(x: 0.4, y: 0.4, width: 0.2, height: 0.3)
+        func portrait(_ skin: SkinTone) -> EditRecipe {
+            var recipe = EditRecipe()
+            suggestion.applyingPortrait(to: &recipe, detail: PortraitDetail(faces: [face], eyes: [face], teeth: [face], skin: skin))
+            return recipe
+        }
+        let cold = portrait(SkinTone(luminance: 0.3, blueToGreen: 1))
+        XCTAssertEqual(cold.whiteBalanceBlue, 0.8, accuracy: 0.001)
+        XCTAssertLessThan(try XCTUnwrap(cold.subjectMask).exposure, 0.8)
+        XCTAssertEqual(cold.faceRegions, [face])
+        XCTAssertGreaterThan(cold.eyeLight, 0)
+        XCTAssertGreaterThan(cold.teethWhitening, 0)
+        // Natural light and deeper skin are left alone.
+        let natural = portrait(SkinTone(luminance: 0.05, blueToGreen: 0.5))
+        XCTAssertEqual(natural.whiteBalanceBlue, 1)
+        XCTAssertEqual(try XCTUnwrap(natural.subjectMask).exposure, 0.8)
+    }
+
+    func testOnlyAnOpenMouthHasTeeth() throws {
+        let face = FaceRegion(x: 0.2, y: 0.4, width: 0.2, height: 0.3)
+        func mouth(height: Double) -> [MaskPoint] { [MaskPoint(x: 0.3, y: 0.2), MaskPoint(x: 0.7, y: 0.2), MaskPoint(x: 0.5, y: 0.2 + height)] }
+        XCTAssertNil(BeautifyAnalyzer.mouthOpening(mouth(height: 0.01), face: face, aspect: 1.5))
+        let open = try XCTUnwrap(BeautifyAnalyzer.mouthOpening(mouth(height: 0.1), face: face, aspect: 1.5))
+        XCTAssertEqual(open.x, 0.26, accuracy: 1e-9)
+        XCTAssertEqual(open.width, 0.08, accuracy: 1e-9)
+    }
+
+    func testWhiteningPicksTeethNotLips() {
+        XCTAssertGreaterThan(TeethWhitening.weight(red: 0.5, green: 0.4, blue: 0.27), 0.9)
+        XCTAssertLessThan(TeethWhitening.weight(red: 0.45, green: 0.1, blue: 0.1), 0.05)
+        XCTAssertLessThan(TeethWhitening.weight(red: 0.01, green: 0.008, blue: 0.008), 0.05)
+    }
+
+    func testSkinToneIsMeasuredInsideTheFace() throws {
+        let width = 80, height = 80
+        var rgba = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height { for x in 0..<width {
+            // Vision's origin is at the bottom, so a face with y above 0.5 is in the top half.
+            let color: [UInt8] = y < height / 2 ? [200, 150, 150] : [40, 90, 200]
+            for c in 0..<3 { rgba[(y * width + x) * 4 + c] = color[c] }
+        } }
+        let skin = try XCTUnwrap(SkinTone.measure(width: width, height: height, rgba: rgba, face: FaceRegion(x: 0.25, y: 0.5, width: 0.5, height: 0.5)))
+        XCTAssertEqual(skin.blueToGreen, 1, accuracy: 0.001)
+        XCTAssertLessThan(skin.blueGain, 1)
+        XCTAssertNil(SkinTone.measure(width: width, height: height, rgba: rgba, face: FaceRegion(x: 0.25, y: 0, width: 0.5, height: 0.5)))
+    }
+
     func testAutoPreservesCropAndExistingSubjectMask() throws {
         var histogram = [Int](repeating: 0, count: 64); histogram[20] = 100
         let light = try XCTUnwrap(AutoLightSuggestion.estimate(histogram: histogram))

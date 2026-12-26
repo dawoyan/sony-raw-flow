@@ -36,8 +36,7 @@ enum SubjectMaskRenderer {
             changed = adjusted
         }
         if adjustment.contrast != 1 || adjustment.saturation != 1 {
-            let filter = CIFilter.colorControls(); filter.inputImage = changed
-            filter.contrast = Float(max(0.4, min(1.8, adjustment.contrast)))
+            let filter = CIFilter.colorControls(); filter.inputImage = try ToneAdjustment.applyContrast(changed, contrast: adjustment.contrast)
             filter.saturation = Float(max(0, min(2, adjustment.saturation)))
             guard let result = filter.outputImage else { throw RenderError.cannotRender }
             changed = result
