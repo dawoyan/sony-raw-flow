@@ -16,13 +16,14 @@ public struct ExportItem: Sendable {
 }
 
 public enum ExportError: LocalizedError {
-    case unsupportedVideo, destinationExists(String), wouldReplaceOriginal, cannotWrite
+    case unsupportedVideo, destinationExists(String), wouldReplaceOriginal, cannotWrite, portraitRequiresPNG
     public var errorDescription: String? {
         switch self {
         case .unsupportedVideo: return "Video export is not available yet."
         case .destinationExists(let name): return "A file named \(name) already exists; it was not overwritten."
         case .wouldReplaceOriginal: return "The output would overwrite a catalog original, so it was skipped."
         case .cannotWrite: return "The JPEG could not be written."
+        case .portraitRequiresPNG: return "Clean Portrait requires a lossless PNG export to preserve subject pixels."
         }
     }
 }
@@ -37,6 +38,7 @@ public enum JPEGExporter {
     }
 
     public static func export(_ item: ExportItem, destination: URL, quality: Double = 0.85, maximumDimension: Int? = 2560, keepMetadata: Bool = true, replaceExisting: Bool = false, protectedOriginals: [URL] = []) throws -> URL {
+        guard item.recipe.cleanPortrait == nil else { throw ExportError.portraitRequiresPNG }
         if ["mp4", "mov", "mxf"].contains(item.sourceURL.pathExtension.lowercased()) { throw ExportError.unsupportedVideo }
         let directory = destination.deletingLastPathComponent()
         try validateDestination(destination, source: item.sourceURL, protectedOriginals: protectedOriginals, replaceExisting: replaceExisting)

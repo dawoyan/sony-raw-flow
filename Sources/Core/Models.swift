@@ -114,6 +114,19 @@ public struct RetouchStroke: Codable, Hashable, Sendable {
     }
 }
 
+/// Masks are row-major top-left-origin bytes in the uncropped working image.
+public struct CleanPortraitEdit: Codable, Hashable, Sendable {
+    public var width: Int
+    public var height: Int
+    public var subject: Data
+    public var removal: Data
+    public var safetyMargin: Double
+    public init(width: Int, height: Int, subject: Data, removal: Data, safetyMargin: Double = 0.01) {
+        self.width = width; self.height = height; self.subject = subject
+        self.removal = removal; self.safetyMargin = safetyMargin
+    }
+}
+
 /// Versioned, non-destructive edit settings. The original file is never changed.
 public struct EditRecipe: Codable, Hashable, Sendable {
     public var version: Int
@@ -157,6 +170,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     public var lightingMask: LightingMask?
     public var localColor: LocalColorAdjustment?
     public var retouchStrokes: [RetouchStroke] = []
+    public var cleanPortrait: CleanPortraitEdit?
     /// Nil keeps the whole photo.
     public var crop: CropRegion?
     /// Degrees, clockwise.
@@ -170,7 +184,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, exposure, contrast, saturation, whites, blacks, midtones, blackPointRed, blackPointGreen, blackPointBlue, whiteBalanceRed, whiteBalanceGreen, whiteBalanceBlue, dehaze, hueSaturation, toneCurve, subjectMask, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, eyeLight, cornerExposure, localExposure, maskFeather, lightingMask, localColor, retouchStrokes, crop, straighten
+        case version, exposure, contrast, saturation, whites, blacks, midtones, blackPointRed, blackPointGreen, blackPointBlue, whiteBalanceRed, whiteBalanceGreen, whiteBalanceBlue, dehaze, hueSaturation, toneCurve, subjectMask, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, eyeLight, cornerExposure, localExposure, maskFeather, lightingMask, localColor, retouchStrokes, cleanPortrait, crop, straighten
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -213,6 +227,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         lightingMask = try c.decodeIfPresent(LightingMask.self, forKey: .lightingMask)
         localColor = try c.decodeIfPresent(LocalColorAdjustment.self, forKey: .localColor)
         retouchStrokes = try c.decodeIfPresent([RetouchStroke].self, forKey: .retouchStrokes) ?? []
+        cleanPortrait = try c.decodeIfPresent(CleanPortraitEdit.self, forKey: .cleanPortrait)
         crop = try c.decodeIfPresent(CropRegion.self, forKey: .crop)
         straighten = try c.decodeIfPresent(Double.self, forKey: .straighten) ?? 0
     }

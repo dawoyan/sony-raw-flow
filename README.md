@@ -154,3 +154,7 @@ Exports and previews report rendering errors instead of silently omitting edits.
 ### Batch focus suggestions
 
 Analyze photos combines exposure checks with SmartCull focus review and groups photos taken within three seconds when their perceptual fingerprints are similar. The best frame is a provisional suggestion based on exposure, focus review and preview sharpness. The app does not automatically reject or delete anything. Similarity and focus can be wrong, especially with moving subjects; review the suggested group. Sharpness scores use previews and are not full-resolution focus measurements.
+
+### Clean Portrait (experimental)
+
+In Develop or the Library, **Clean Portrait** removes background people and objects around a subject you choose. Review the preview, then apply or discard it. It needs two local models that are not in git; `scripts/install-portrait-models.sh` installs them from archives you supply. These edits export as full-resolution PNG with a JSON sidecar, not JPEG. See [docs/CleanPortrait.md](docs/CleanPortrait.md) for setup and limits, and [CHANGELOG.md](CHANGELOG.md) for recent changes.

@@ -95,6 +95,10 @@ public struct ContentView: View {
     @State private var showImporter = false
     @State private var preview: PreviewItem?
     @State private var developAsset: CatalogAsset?
+    @State private var startCleanPortrait = false
+    @State private var portraitBatchActive = false
+    @State private var portraitBatchQueue: [UUID] = []
+    @State private var portraitBatchApproved: Set<UUID> = []
     @State private var libraryStatus = ""
     @State private var selectedAssetID: UUID?
     @State private var librarySelection = FilmstripSelection()
@@ -138,7 +142,10 @@ public struct ContentView: View {
     private var mainContent: some View {
         Group {
         if let asset = developAsset {
-            DevelopView(initialAsset: asset, assets: visibleAssets, catalogAssets: assets, onDelete: { deletePhotos($0) }, onImport: { importFromDevelop($0) }) { lastPhoto in selectedAssetID = lastPhoto; developAsset = nil }
+            DevelopView(initialAsset: asset, assets: visibleAssets, catalogAssets: assets, initialPortrait: startCleanPortrait,
+                initialBatch: portraitBatchActive, onDelete: { deletePhotos($0) }, onImport: { importFromDevelop($0) },
+                onPortraitApplied: { if portraitBatchActive { portraitBatchApproved.insert(asset.id) } },
+                onStopBatch: { portraitBatchQueue.removeAll() }) { lastPhoto in finishPortraitDevelop(lastPhoto) }.id(asset.id)
         } else {
         NavigationSplitView {
             List {
@@ -157,6 +164,7 @@ public struct ContentView: View {
             }
             .toolbar {
                 ToolbarItem { Button("Import…", systemImage: "square.and.arrow.down") { chooseSource() }.disabled(busy) }
+                ToolbarItem { Button("Clean Portrait", systemImage: "person.crop.rectangle") { if let asset = selectedAsset { startCleanPortrait = true; developAsset = asset } }.disabled(busy || selectedAsset == nil) }
             }
         }
         }
@@ -361,6 +369,7 @@ public struct ContentView: View {
         if photos.count > 1 {
             HStack {
                 Text("\(photos.count) photos selected").monospacedDigit()
+                Button("Clean Portrait selection…") { beginPortraitBatch(photos) }.disabled(busy)
                 Button("Delete from Disk…", role: .destructive) { confirmLibraryDeletion(photos) }.disabled(busy)
                 Button("Clear selection") { librarySelection.clear() }
             }.font(.callout)
@@ -377,7 +386,30 @@ public struct ContentView: View {
         let photos = visibleAssets.filter { ids.contains($0.id) }
         return [ClickMenuItem(title: "Preview", action: { openPreview(asset) }),
                 ClickMenuItem(title: "Develop", isEnabled: !busy, action: { developAsset = asset }),
+                ClickMenuItem(title: "Clean Portrait", isEnabled: !busy, action: { startCleanPortrait = true; developAsset = asset }),
+                ClickMenuItem(title: "Clean Portrait selection…", isEnabled: !busy && photos.count > 1, action: { beginPortraitBatch(photos) }),
                 ClickMenuItem(title: photos.count > 1 ? "Delete \(photos.count) Photos from Disk…" : "Delete from Disk…", isEnabled: !busy, action: { confirmLibraryDeletion(photos) })]
+    }
+
+    private func beginPortraitBatch(_ photos: [CatalogAsset]) {
+        let eligible = photos.filter { $0.mediaKind != MediaKind.video.rawValue }
+        guard let first = eligible.first else { return }
+        portraitBatchActive = true; portraitBatchQueue = eligible.dropFirst().map(\.id); portraitBatchApproved = []
+        startCleanPortrait = true; developAsset = first
+    }
+
+    private func finishPortraitDevelop(_ lastPhoto: UUID?) {
+        selectedAssetID = lastPhoto
+        guard portraitBatchActive else { developAsset = nil; startCleanPortrait = false; return }
+        while !portraitBatchQueue.isEmpty {
+            let nextID = portraitBatchQueue.removeFirst()
+            // A photo deleted during the batch is skipped, not treated as the end of it.
+            if let next = assets.first(where: { $0.id == nextID }) { developAsset = next; return }
+        }
+        let reviewed = assets.filter { portraitBatchApproved.contains($0.id) && (try? $0.recipe().cleanPortrait) != nil }
+        portraitBatchActive = false; portraitBatchQueue = []; portraitBatchApproved = []
+        developAsset = nil; startCleanPortrait = false
+        if !reviewed.isEmpty { exportReviewError = nil; exportReviewSession = ExportReviewSession(assets: reviewed) }
     }
     @MainActor private func confirmLibraryDeletion(_ photos: [CatalogAsset]) {
         guard !busy, PhotoDeletion.confirm(photos, catalog: assets) else { return }
@@ -558,7 +590,7 @@ public struct ContentView: View {
         guard !chosen.isEmpty else { return }
         let names = chosen.map { ExportNaming.name(for: $0, in: assets) }
         let panel = NSOpenPanel()
-        panel.message = replaceExisting ? "Choose a folder for exported JPEGs. Existing JPEGs may be replaced after confirmation." : "Choose a folder for exported JPEGs. Existing files will not be replaced."
+        panel.message = replaceExisting ? "Choose a folder. Existing JPEGs may be replaced after confirmation; Clean Portrait PNGs and sidecars are never replaced." : "Choose a folder for the exported photos. Existing files will not be replaced."
         panel.prompt = "Export to This Folder"
         panel.directoryURL = SaveLocation.export.folder ?? destination
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
@@ -599,19 +631,24 @@ public struct ContentView: View {
             for (index, item) in items.enumerated() {
                 exportStatus = "Exporting \(index + 1) of \(items.count): \(item.sourceURL.lastPathComponent)"
                 do {
-                    let output = directory.appendingPathComponent(names[index])
-                    _ = try await Task.detached(priority: .utility) { try JPEGExporter.export(item, destination: output, quality: quality, maximumDimension: maxDimension, keepMetadata: preserveMetadata, replaceExisting: replace, protectedOriginals: originals) }.value
+                    let named = directory.appendingPathComponent(names[index])
+                    let output = item.recipe.cleanPortrait == nil ? named : named.deletingPathExtension().appendingPathExtension("png")
+                    _ = try await Task.detached(priority: .utility) {
+                        if item.recipe.cleanPortrait != nil { return try PortraitPNGExporter.export(item, destination: output, keepMetadata: preserveMetadata, protectedOriginals: originals) }
+                        return try JPEGExporter.export(item, destination: output, quality: quality, maximumDimension: maxDimension, keepMetadata: preserveMetadata, replaceExisting: replace, protectedOriginals: originals)
+                    }.value
                     completed += 1
                 } catch { failures.append("\(item.sourceURL.lastPathComponent): \(error.localizedDescription)") }
             }
-            exportStatus = "Exported \(completed) of \(items.count) JPEGs to \(directory.path)."
+            exportStatus = "Exported \(completed) of \(items.count) photos to \(directory.path)."
             DebugLog.record("Export finished: \(completed) succeeded, \(failures.count) failed")
             if !failures.isEmpty { errorMessage = "\(failures.count) file(s) could not be exported:\n" + failures.joined(separator: "\n") }
         }
     }
 
     private func importFromDevelop(_ lastPhoto: UUID) {
-        selectedAssetID = lastPhoto; developAsset = nil
+        selectedAssetID = lastPhoto; developAsset = nil; startCleanPortrait = false
+        portraitBatchActive = false; portraitBatchQueue = []; portraitBatchApproved = []
         // Let the Library appear before the folder chooser opens.
         DispatchQueue.main.async { if !busy { chooseSource() } }
     }
@@ -941,7 +978,7 @@ private struct ExportReviewView: View {
             HStack {
                 VStack(alignment: .leading) {
                     Text("Review export").font(.title2.bold())
-                    Text("Choose which photos to export as JPEGs.").foregroundStyle(.secondary)
+                    Text("Choose photos to export. Clean Portrait edits use lossless PNG and a sidecar.").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Text("\(selection.count) selected").monospacedDigit()
@@ -1444,6 +1481,7 @@ private func loadPreview(url: URL, scope: URL?, bookmark: Data?, maxSize: Int, e
     @Published var image: NSImage?
     @Published var error: String?
     @Published var displayedID: UUID?
+    @Published var displayedRecipe: EditRecipe?
     @Published var displayedOriginal = false
     /// Crop already applied to `image`.
     @Published var displayedCrop: CropRegion?
@@ -1452,12 +1490,13 @@ private func loadPreview(url: URL, scope: URL?, bookmark: Data?, maxSize: Int, e
     private var pending: Request?
     private var worker: Task<Void, Never>?
     private var targetID: UUID?
+    private var targetRecipe: EditRecipe?
     private var targetOriginal = false
     private var targetFullResolution = false
 
     func request(id: UUID, url: URL, bookmark: Data?, recipe: EditRecipe, original: Bool, fullResolution: Bool) {
         if targetID != id || targetOriginal != original { error = nil }
-        targetID = id; targetOriginal = original; targetFullResolution = fullResolution; isRendering = true
+        targetID = id; targetRecipe = recipe; targetOriginal = original; targetFullResolution = fullResolution; isRendering = true
         pending = Request(id: id, url: url, bookmark: bookmark, recipe: recipe, original: original, fullResolution: fullResolution)
         if worker == nil { worker = Task { await run() } }
     }
@@ -1478,13 +1517,13 @@ private func loadPreview(url: URL, scope: URL?, bookmark: Data?, maxSize: Int, e
                     return try PhotoRenderer.render(url: actual, recipe: request.recipe, maximumDimension: request.fullResolution ? 4096 : 1600)
                 }.value
                 guard !Task.isCancelled else { return }
-                if request.id == targetID && request.original == targetOriginal && request.fullResolution == targetFullResolution {
+                if request.id == targetID && request.recipe == targetRecipe && request.original == targetOriginal && request.fullResolution == targetFullResolution {
                     image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                    displayedID = request.id; displayedOriginal = request.original; displayedFullResolution = false; displayedCrop = request.recipe.crop; error = nil
+                    displayedID = request.id; displayedRecipe = request.recipe; displayedOriginal = request.original; displayedFullResolution = false; displayedCrop = request.recipe.crop; error = nil
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                if request.id == targetID && request.original == targetOriginal && request.fullResolution == targetFullResolution && pending == nil {
+                if request.id == targetID && request.recipe == targetRecipe && request.original == targetOriginal && request.fullResolution == targetFullResolution && pending == nil {
                     image = nil; self.error = error.localizedDescription
                 }
             }
@@ -1496,14 +1535,20 @@ private func loadPreview(url: URL, scope: URL?, bookmark: Data?, maxSize: Int, e
 private struct DevelopView: View {
     let assets: [CatalogAsset]
     let catalogAssets: [CatalogAsset]
+    let initialPortrait: Bool
+    let initialBatch: Bool
+    let onPortraitApplied: () -> Void
+    let onStopBatch: () -> Void
     let onDelete: ([CatalogAsset]) -> Void
     let onImport: (UUID) -> Void
     /// Receives the last open photo, or nil if it was deleted.
     let onDone: (UUID?) -> Void
     @State private var asset: CatalogAsset
-    init(initialAsset: CatalogAsset, assets: [CatalogAsset], catalogAssets: [CatalogAsset], onDelete: @escaping ([CatalogAsset]) -> Void, onImport: @escaping (UUID) -> Void, onDone: @escaping (UUID?) -> Void) {
+    init(initialAsset: CatalogAsset, assets: [CatalogAsset], catalogAssets: [CatalogAsset], initialPortrait: Bool = false, initialBatch: Bool = false, onDelete: @escaping ([CatalogAsset]) -> Void, onImport: @escaping (UUID) -> Void, onPortraitApplied: @escaping () -> Void = {}, onStopBatch: @escaping () -> Void = {}, onDone: @escaping (UUID?) -> Void) {
         self.assets = assets
         self.catalogAssets = catalogAssets
+        self.initialPortrait = initialPortrait
+        self.initialBatch = initialBatch; self.onPortraitApplied = onPortraitApplied; self.onStopBatch = onStopBatch
         self.onDelete = onDelete
         self.onImport = onImport
         self.onDone = onDone
@@ -1543,6 +1588,17 @@ private struct DevelopView: View {
     @State private var autoLightMessage = ""
     @State private var beforeAutoLight: EditRecipe?
     @State private var subjectMaskWorking = false
+    @State private var portraitDraft: SubjectMaskAdjustment?
+    @State private var portraitPreview: CleanPortraitEdit?
+    @State private var portraitSubject: SubjectMaskAdjustment?
+    @State private var portraitCandidates: [SubjectMaskAdjustment] = []
+    @State private var portraitSelected: Set<Int> = []
+    @State private var portraitToggleMode = false
+    @State private var portraitSubjectPickMode = false
+    @State private var portraitProtectBrushMode = false
+    @State private var portraitBrushMode = false
+    @State private var portraitBrushSize = 0.04
+    @State private var portraitMessage = ""
     @State private var subjectMaskMessage = ""
     @State private var subjectMaskBrushMode = false
     @State private var subjectMaskBrushIncludes = true
@@ -1578,6 +1634,7 @@ private struct DevelopView: View {
                 let saved = try asset.recipe()
                 suppressHistoryFor = saved == recipe ? nil : saved
                 recipe = saved; chosenCrop = saved.crop; initialized = true
+                if initialBatch { selectPortraitSubject(nil) } else if initialPortrait { beginPortrait() }
             } catch { saveError = "Could not read this photo’s saved settings: \(error.localizedDescription)" }
         }
         .onChange(of: recipe) { oldValue, newValue in
@@ -1635,7 +1692,10 @@ private struct DevelopView: View {
             Text(verbatim: photoCounts(assets)).font(.caption).foregroundStyle(.secondary)
             Toggle(showOriginal ? "Showing Before" : "Showing After", isOn: $showOriginal).toggleStyle(.button)
                 .keyboardShortcut("\\", modifiers: []).help("Toggle before and after")
-            Button("Export Photo…") { exportPhoto() }.disabled(!initialized || exportingPhoto)
+            Button("Clean Portrait") { beginPortrait() }.disabled(!initialized || subjectMaskWorking)
+            if initialBatch { Button("Stop after this photo") { onStopBatch(); portraitMessage = "Remaining batch photos skipped." } }
+            Button("Before/After") { showOriginal.toggle() }.keyboardShortcut("z", modifiers: [])
+            Button("Export Photo…") { exportPhoto() }.disabled(!initialized || exportingPhoto || portraitPreview != nil)
             if asset.mediaKind == MediaKind.raw.rawValue {
                 Button("Move RAW to Trash…") { trashDevelopRAW() }.disabled(exportingPhoto || merger.isMerging)
             }
@@ -1711,6 +1771,16 @@ private struct DevelopView: View {
         } else if retouchMode != nil, showsWhole {
             RetouchDrawingOverlay(strokes: $pendingRetouch, brushSize: retouchBrushSize, hardness: retouchHardness, strength: retouchStrength, onStrokeAdded: { pendingRedo.removeAll() })
                 .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+        } else if portraitSubjectPickMode, showsWhole {
+            SubjectMaskDrawingOverlay(diameter: 0.02, include: true) { points in
+                if let point = points.first { selectPortraitSubject(point) }
+            }.frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+        } else if portraitBrushMode, let draft = portraitDraft, let subject = portraitSubject, showsWhole {
+            PortraitRemovalOverlay(mask: draft, subject: subject, candidates: portraitCandidates, selected: portraitSelected, diameter: portraitBrushSize, protecting: portraitProtectBrushMode) { points in
+                if portraitToggleMode, let point = points.first { togglePortraitCandidate(at: point) }
+                else if portraitProtectBrushMode, let current = portraitSubject { portraitSubject = SubjectMaskBrush.apply(current, points: points, diameter: portraitBrushSize, include: true) }
+                else if let current = portraitDraft { portraitDraft = SubjectMaskBrush.apply(current, points: points, diameter: portraitBrushSize, include: true) }
+            }.frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
         } else if subjectMaskBrushMode, recipe.subjectMask != nil, showsWhole {
             SubjectMaskDrawingOverlay(diameter: subjectMaskBrushDiameter, include: subjectMaskBrushIncludes) { points in
                 if let current = recipe.subjectMask { recipe.subjectMask = SubjectMaskBrush.apply(current, points: points, diameter: subjectMaskBrushDiameter, include: subjectMaskBrushIncludes) }
@@ -1757,6 +1827,7 @@ private struct DevelopView: View {
             cropSection
             lightSection
             colorSection
+            portraitSection
             localSection
             healingSection
             detailSection
@@ -1946,7 +2017,7 @@ private struct DevelopView: View {
     private var exportSection: some View {
         DevelopSection("Export", icon: "square.and.arrow.up", id: "export") {
             Button { exportPhoto() } label: { Label("Export This Photo…", systemImage: "square.and.arrow.up") }
-                .disabled(!initialized || exportingPhoto)
+                .disabled(!initialized || exportingPhoto || portraitPreview != nil)
             if exportingPhoto { ProgressView("Exporting photo…") }
             if !photoExportMessage.isEmpty { Text(photoExportMessage).font(.caption).foregroundStyle(.secondary) }
             Toggle("Select for export", isOn: Binding(get: { asset.exportSelected == true }, set: { value in asset.exportSelected = value; saveMetadata() }))
@@ -2064,6 +2135,153 @@ private struct DevelopView: View {
             }
         }
     }
+    private var portraitSection: some View {
+        DevelopSection("Clean Portrait", icon: "person.crop.rectangle", id: "clean-portrait") {
+            Text("Review the detected subject, including hair, fur and anything held. All fills require before/after review.").font(.caption).foregroundStyle(.secondary)
+            Button("Choose subject") { choosePortraitSubject() }.disabled(subjectMaskWorking)
+            if subjectMaskWorking { ProgressView("Finding subject…").controlSize(.small) }
+            if !subjectMaskMessage.isEmpty { Text(subjectMaskMessage).font(.caption).foregroundStyle(.secondary) }
+            HStack {
+                Button("Paint removal") { beginPortrait() }.disabled(subjectMaskWorking)
+                if portraitSubject != nil { Button("Protect more") { portraitToggleMode = false; portraitProtectBrushMode = true; portraitBrushMode = true } }
+                if portraitBrushMode { Button("Done painting") { portraitBrushMode = false } }
+            }
+            if portraitDraft != nil {
+                if !portraitCandidates.isEmpty {
+                    Text("\(portraitSelected.count) of \(portraitCandidates.count) proposals selected; selected outlines are orange.").font(.caption)
+                    Button("Toggle proposals") { portraitToggleMode = true; portraitProtectBrushMode = false; portraitBrushMode = true }
+                }
+                control("Removal brush size", value: $portraitBrushSize, range: 0.005...0.3, defaultValue: 0.04)
+                Button("Clear selection") {
+                    if var draft = portraitDraft { draft.mask = Data(repeating: 0, count: draft.mask.count); portraitDraft = draft }
+                    portraitSelected = []; portraitBrushMode = false
+                }
+                Button("Preview cleanup") { previewPortrait() }
+            }
+            if let preview = portraitPreview {
+                Text("Review before and after, then apply or discard this preview.").font(.caption).foregroundStyle(.orange)
+                HStack {
+                    Button("Apply cleanup") { recipe.cleanPortrait = preview; portraitPreview = nil; showOriginal = false; onPortraitApplied() }
+                        .disabled(renderer.isRendering || renderer.error != nil || renderer.displayedOriginal || renderer.displayedRecipe?.cleanPortrait != preview)
+                    Button("Discard preview") { portraitPreview = nil; showOriginal = false }
+                }
+            }
+            if recipe.cleanPortrait != nil {
+                Text("Low confidence: compare before and after before exporting.").font(.caption).foregroundStyle(.orange)
+                Button("Revert Clean Portrait") { recipe.cleanPortrait = nil; portraitPreview = nil; portraitDraft = nil; portraitSelected = []; portraitBrushMode = false }
+            }
+            if !portraitMessage.isEmpty { Text(portraitMessage).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+
+    private func beginPortrait() {
+        guard initialized, !subjectMaskWorking else { return }
+        if portraitSubject == nil, let saved = recipe.cleanPortrait {
+            portraitSubject = SubjectMaskAdjustment(width: saved.width, height: saved.height, mask: saved.subject, feather: 0)
+        }
+        guard let subject = portraitSubject,
+              subject.width > 0, subject.height > 0, subject.width <= Int.max / subject.height,
+              subject.mask.count == subject.width * subject.height else {
+            choosePortraitSubject()
+            return
+        }
+        let old = recipe.cleanPortrait
+        let restored = old.flatMap { $0.width == subject.width && $0.height == subject.height ? $0.removal : nil }
+        if portraitDraft?.width != subject.width || portraitDraft?.height != subject.height {
+            portraitDraft = SubjectMaskAdjustment(width: subject.width, height: subject.height,
+                mask: restored ?? Data(repeating: 0, count: subject.width * subject.height), feather: 0)
+        }
+        cropMode = false; subjectMaskBrushMode = false; retouchMode = nil; maskMode = nil; eyeBrushMode = false
+        showOriginal = false; portraitSubjectPickMode = false; portraitToggleMode = false; portraitProtectBrushMode = false; portraitBrushMode = true; updateDevelopViewport { $0.fit() }
+        portraitMessage = "Paint unwanted background in red, then choose Preview cleanup. Keep clear of the green subject and a small margin around it."
+    }
+
+    private func previewPortrait() {
+        guard let subject = portraitSubject, let draft = portraitDraft,
+              subject.width == draft.width, subject.height == draft.height,
+              subject.width > 0, subject.height > 0, subject.width <= Int.max / subject.height,
+              subject.mask.count == subject.width * subject.height, draft.mask.count == subject.mask.count else {
+            portraitMessage = "Detect the subject and paint a removal area first."; return
+        }
+        let subjectBits = [UInt8](subject.mask).map { $0 != 0 }
+        var selected = [UInt8](draft.mask).map { $0 != 0 }
+        for index in portraitSelected where portraitCandidates.indices.contains(index) {
+            let candidate = [UInt8](portraitCandidates[index].mask)
+            guard candidate.count == selected.count else { portraitMessage = "A proposal has invalid dimensions."; return }
+            for i in selected.indices where candidate[i] != 0 { selected[i] = true }
+        }
+        guard subjectBits.contains(true), selected.contains(true) else { portraitMessage = "Both a subject and a removal selection are required."; return }
+        let margin = max(1, Int(ceil(Double(min(subject.width, subject.height)) * 0.01)))
+        do {
+            let protected = try CleanPortraitEngine.dilate(subjectBits, width: subject.width, height: subject.height, radius: margin)
+            guard !zip(protected, selected).contains(where: { $0 && $1 }) else {
+                portraitMessage = "The selection touches the subject or its safety margin. Clear it and paint farther away."; return
+            }
+            portraitPreview = CleanPortraitEdit(width: subject.width, height: subject.height, subject: subject.mask, removal: Data(selected.map { $0 ? 255 : 0 }))
+            portraitBrushMode = false; showOriginal = false
+            portraitMessage = CleanPortraitEngine.exceedsCoverageGate(selected)
+                ? "Large removal: over 15% of the photo will be invented. Check the result closely, then apply or discard."
+                : "Low confidence: compare before and after, then apply or discard."
+        } catch { portraitMessage = "Could not prepare the masks: \(error.localizedDescription)" }
+    }
+
+    /// Stops drawing but keeps the masks, so another tool can receive the pointer.
+    private func leavePortraitTools() {
+        portraitBrushMode = false; portraitSubjectPickMode = false
+        portraitToggleMode = false; portraitProtectBrushMode = false
+    }
+
+    private func choosePortraitSubject() {
+        portraitPreview = nil
+        cropMode = false; subjectMaskBrushMode = false; retouchMode = nil; maskMode = nil; eyeBrushMode = false
+        portraitBrushMode = false; portraitSubjectPickMode = true; showOriginal = false
+        updateDevelopViewport { $0.fit() }
+        portraitMessage = "Click the person or animal to protect."
+    }
+
+    private func togglePortraitCandidate(at point: MaskPoint) {
+        guard let draft = portraitDraft else { return }
+        let x = min(draft.width-1, max(0, Int(point.x * Double(draft.width))))
+        let y = min(draft.height-1, max(0, Int(point.y * Double(draft.height))))
+        let pixel = y * draft.width + x
+        guard let index = portraitCandidates.indices.reversed().first(where: { portraitCandidates[$0].mask.count > pixel && portraitCandidates[$0].mask[pixel] > 0 }) else {
+            portraitMessage = "Click inside an outline to toggle it."; return
+        }
+        if portraitSelected.contains(index) { portraitSelected.remove(index) } else { portraitSelected.insert(index) }
+    }
+
+    private func selectPortraitSubject(_ point: MaskPoint?) {
+        guard !subjectMaskWorking else { return }
+        portraitSubjectPickMode = false; subjectMaskWorking = true
+        let requestID = asset.id, url = asset.sourceURL, bookmark = asset.bookmark
+        var baseRecipe = recipe
+        baseRecipe.cleanPortrait = nil; baseRecipe.crop = nil; baseRecipe.straighten = 0
+        Task {
+            let selected = await Task.detached(priority: .userInitiated) { () -> Result<PortraitSubjectResult, Error> in
+                var stale = false
+                let resolved = bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? url
+                let access = resolved.startAccessingSecurityScopedResource()
+                defer { if access { resolved.stopAccessingSecurityScopedResource() } }
+                do {
+                    let image = try PhotoRenderer.render(url: resolved, recipe: baseRecipe, maximumDimension: 1600)
+                    let chosen = try point ?? SubjectVision.largestForegroundPoint(in: image)
+                    return .success(try SubjectVision.detectPortrait(in: image, point: chosen))
+                } catch { return .failure(error) }
+            }.value
+            subjectMaskWorking = false
+            guard asset.id == requestID else { return }
+            switch selected {
+            case .success(let result):
+                portraitSubject = result.subject; portraitDraft = nil; portraitCandidates = result.people + result.objects
+                portraitSelected = initialBatch ? Set(result.people.indices) : Set(portraitCandidates.indices)
+                beginPortrait()
+                if !portraitCandidates.isEmpty { portraitToggleMode = true }
+                portraitMessage = portraitCandidates.isEmpty ? "Subject is green. Protect missed hair or fur, then paint unwanted background red." : "Subject is green. Click a background outline to toggle its selection."
+            case .failure(let error): portraitMessage = "Could not select that subject: \(error.localizedDescription). Choose subject and click again."
+            }
+        }
+    }
+
     private var localSection: some View {
         DevelopSection("Local lighting", icon: "circle.lefthalf.filled", id: "local") {
             Button("Detect Subject Mask") { detectSubjectMask() }.disabled(subjectMaskWorking)
@@ -2081,8 +2299,8 @@ private struct DevelopView: View {
                 maskAdjustmentControl("Subject texture", keyPath: \.texture, range: 0...1, defaultValue: 0)
                 maskAdjustmentControl("Subject clarity", keyPath: \.clarity, range: 0...1, defaultValue: 0)
                 HStack {
-                    Button("Paint mask") { subjectMaskBrushMode = true; subjectMaskBrushIncludes = true; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
-                    Button("Erase mask") { subjectMaskBrushMode = true; subjectMaskBrushIncludes = false; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
+                    Button("Paint mask") { leavePortraitTools(); subjectMaskBrushMode = true; subjectMaskBrushIncludes = true; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
+                    Button("Erase mask") { leavePortraitTools(); subjectMaskBrushMode = true; subjectMaskBrushIncludes = false; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
                 }
                 control("Mask brush size", value: $subjectMaskBrushDiameter, range: 0.01...0.3, defaultValue: 0.08)
                 if subjectMaskBrushMode { Button("Done correcting mask") { subjectMaskBrushMode = false } }
@@ -2098,11 +2316,11 @@ private struct DevelopView: View {
             if eyeBrushMode { Text("Draw around each eye, then select Done and raise Eye Light.").font(.caption).foregroundStyle(.secondary) }
             control("Corners", value: $recipe.cornerExposure, range: -1...1, defaultValue: 0)
             Text("Negative darkens the edges; positive lightens them.").font(.caption).foregroundStyle(.secondary)
-            Button("Linear gradient") { cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .linearGradient; showOriginal = false }
+            Button("Linear gradient") { leavePortraitTools(); cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .linearGradient; showOriginal = false }
             HStack {
-                Button("Oval") { cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .oval; showOriginal = false }
-                Button("Rectangle") { cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .rectangle; showOriginal = false }
-                Button("Brush") { cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .brush; showOriginal = false }
+                Button("Oval") { leavePortraitTools(); cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .oval; showOriginal = false }
+                Button("Rectangle") { leavePortraitTools(); cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .rectangle; showOriginal = false }
+                Button("Brush") { leavePortraitTools(); cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .brush; showOriginal = false }
             }
             if maskMode != nil {
                 Text("Drag on the photo to draw the area. Escape cancels.").font(.caption).foregroundStyle(.orange)
@@ -2117,7 +2335,7 @@ private struct DevelopView: View {
                     localColorControl("Temperature", keyPath: \.temperature, range: -1200...1200, defaultValue: 0)
                     localColorControl("Tint", keyPath: \.tint, range: -60...60, defaultValue: 0)
                     localColorControl("Saturation", keyPath: \.saturation, range: 0...1.5, defaultValue: 1)
-                    Button("Redraw gradient") { maskMode = .linearGradient; showOriginal = false }
+                    Button("Redraw gradient") { leavePortraitTools(); maskMode = .linearGradient; showOriginal = false }
                 } else { control("Feather", value: $recipe.maskFeather, range: 0...1, defaultValue: 0.25) }
                 Button("Remove area") { recipe.lightingMask = nil; recipe.localExposure = 0; recipe.localColor = nil; maskMode = nil }
             }
@@ -2179,8 +2397,9 @@ private struct DevelopView: View {
 
     /// Crop, mask and brush positions refer to the whole photo, so those tools show all of it.
     private var displayRecipe: EditRecipe {
-        guard cropMode || retouchMode != nil || maskMode != nil || eyeBrushMode else { return recipe }
         var whole = recipe
+        if let portraitPreview { whole.cleanPortrait = portraitPreview }
+        guard cropMode || retouchMode != nil || maskMode != nil || eyeBrushMode || portraitBrushMode || portraitSubjectPickMode else { return whole }
         whole.crop = nil; whole.straighten = 0
         return whole
     }
@@ -2196,6 +2415,7 @@ private struct DevelopView: View {
     }
     private func beginCrop() {
         guard initialized else { return }
+        leavePortraitTools()
         retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll(); maskMode = nil; eyeBrushMode = false
         showOriginal = false; developZoomTool = false; cropMode = true
         cropStart = (recipe, editHistory)
@@ -2229,12 +2449,14 @@ private struct DevelopView: View {
     private func confirmTool() {
         if cropMode { endCrop() }
         else if retouchMode != nil { if pendingRetouch.isEmpty { retouchMode = nil } else { applyRetouch() } }
+        else if portraitBrushMode || portraitSubjectPickMode { leavePortraitTools() }
         else if maskMode != nil { maskMode = nil }
         else if developZoomTool { developZoomTool = false }
     }
     private func cancelTool() {
         if cropMode { cancelCrop() }
         else if retouchMode != nil { retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll() }
+        else if portraitBrushMode || portraitSubjectPickMode { leavePortraitTools() }
         else if maskMode != nil { maskMode = nil }
         else if developZoomTool { developZoomTool = false }
         else if merger.isMerging { merger.cancel() }
@@ -2303,6 +2525,8 @@ private struct DevelopView: View {
         chosenCrop = nil; cropMode = false; cropStart = nil; cropRatio = .free
         sliderHistoryStart = nil; maskMode = nil; retouchMode = nil
         subjectMaskBrushMode = false; eyeBrushMode = false; whiteBalancePickMode = false
+        leavePortraitTools()
+        portraitPreview = nil; portraitSubject = nil; portraitDraft = nil; portraitCandidates = []; portraitSelected = []; portraitMessage = ""
         pendingRetouch.removeAll(); pendingRedo.removeAll()
         beforeBeautify = nil; beforeAutoLight = nil
         beautifyMessage = ""; autoLightMessage = ""
@@ -2321,6 +2545,7 @@ private struct DevelopView: View {
         suppressHistoryFor = next; recipe = next; chosenCrop = next.crop
     }
     private func selectRetouchMode(_ mode: RetouchMode) {
+        leavePortraitTools()
         cropMode = false; maskMode = nil; showOriginal = false; retouchMode = mode
         retouchBrushSize = mode == .heal ? 0.006 : 0.08
     }
@@ -2467,6 +2692,7 @@ private struct DevelopView: View {
     }
 
     @MainActor private func exportPhoto() {
+        if recipe.cleanPortrait != nil { exportPortraitPhoto(); return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.jpeg]
         panel.nameFieldStringValue = ExportNaming.name(for: asset, in: catalogAssets)
@@ -2492,6 +2718,30 @@ private struct DevelopView: View {
         }
     }
 
+    @MainActor private func exportPortraitPhoto() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose a folder for the full-resolution PNG and Clean Portrait sidecar. Existing files will not be replaced."
+        panel.prompt = "Export to This Folder"
+        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
+        panel.directoryURL = SaveLocation.export.folder ?? asset.sourceURL.deletingLastPathComponent()
+        guard panel.runModal() == .OK, let directory = panel.url else { return }
+        SaveLocation.export.remember(directory)
+        let name = (ExportNaming.name(for: asset, in: catalogAssets) as NSString).deletingPathExtension + ".png"
+        let destination = directory.appendingPathComponent(name)
+        let item = ExportItem(sourceURL: asset.sourceURL, bookmark: asset.bookmark, recipe: recipe, tags: asset.tagList)
+        let originals = catalogAssets.map(\.sourceURL)
+        let preserveMetadata = keepMetadata
+        exportingPhoto = true; photoExportMessage = ""
+        Task {
+            let access = directory.startAccessingSecurityScopedResource()
+            defer { if access { directory.stopAccessingSecurityScopedResource() }; exportingPhoto = false }
+            do {
+                _ = try await Task.detached(priority: .userInitiated) { try PortraitPNGExporter.export(item, destination: destination, keepMetadata: preserveMetadata, protectedOriginals: originals) }.value
+                photoExportMessage = "Exported \(destination.lastPathComponent) and its sidecar."
+            } catch { saveError = "Could not export photo: \(error.localizedDescription)" }
+        }
+    }
+
     private func applyLook(_ look: String) {
         var next = EditRecipe()
         switch look {
@@ -2504,7 +2754,7 @@ private struct DevelopView: View {
         case "Snow Portrait": next.contrast = 1.06; next.highlights = 0.22; next.hueSaturation[5] = -0.12; next.hueSaturation[6] = -0.10
         default: break
         }
-        next.crop = recipe.crop; next.straighten = recipe.straighten
+        next.crop = recipe.crop; next.straighten = recipe.straighten; next.cleanPortrait = recipe.cleanPortrait
         recipe = next
     }
 
@@ -2644,6 +2894,7 @@ private struct DevelopView: View {
 
     private func beginEyeSelection() {
         cropMode = false; subjectMaskBrushMode = false; retouchMode = nil
+        leavePortraitTools()
         maskMode = nil; eyeBrushMode = true; showOriginal = false
     }
 
@@ -2702,13 +2953,14 @@ private struct DevelopView: View {
         catch { context.rollback(); saveError = error.localizedDescription; return false }
     }
     private func select(_ photo: CatalogAsset) {
-        guard photo.id != asset.id, persistRecipe() else { return }
+        guard !initialBatch, photo.id != asset.id, persistRecipe() else { return }
         do {
             let nextRecipe = try photo.recipe()
             showOriginal = false
             hazeCastSuggestion = nil; hazeCastBaseRecipe = nil; hazeCastMessage = ""
             beforeBeautify = nil; beforeAutoLight = nil; autoLightMessage = ""; beautifyMessage = ""; photoExportMessage = ""; maskMode = nil
             retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll(); retouchDonorID = nil
+            portraitBrushMode = false; portraitSubjectPickMode = false; portraitPreview = nil; portraitSubject = nil; portraitDraft = nil; portraitCandidates = []; portraitSelected = []; portraitMessage = ""
             editHistory.clear(); sliderHistoryStart = nil
             suppressHistoryFor = nextRecipe == recipe ? nil : nextRecipe
             cropMode = false; chosenCrop = nextRecipe.crop

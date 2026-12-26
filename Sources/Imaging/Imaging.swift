@@ -149,7 +149,7 @@ public enum PhotoRenderer {
         recipe.sharpening == 0 && recipe.noiseReduction == 0 && recipe.fringeReduction == 0 && recipe.lensCorrection &&
         recipe.faceSmoothing == 0 && recipe.faceRegions.isEmpty && recipe.eyeRegions.isEmpty && recipe.faceBrightness == 0 &&
         recipe.eyeClarity == 0 && recipe.eyeLight == 0 && recipe.cornerExposure == 0 && recipe.localExposure == 0 &&
-        recipe.lightingMask == nil && recipe.retouchStrokes.isEmpty && recipe.crop == nil && recipe.straighten == 0
+        recipe.lightingMask == nil && recipe.retouchStrokes.isEmpty && recipe.cleanPortrait == nil && recipe.crop == nil && recipe.straighten == 0
     }
 
     private static func renderOriginalRaster(url: URL, maximumDimension: CGFloat) -> CGImage? {
@@ -314,7 +314,7 @@ public enum PhotoRenderer {
         }
         output = try SubjectMaskRenderer.apply(output, adjustment: recipe.subjectMask)
         guard let result = context.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: outputColorSpace) ?? softwareContext.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: outputColorSpace) else { throw RenderError.cannotRender }
-        guard !recipe.retouchStrokes.isEmpty else { return result }
+        guard !recipe.retouchStrokes.isEmpty else { return try CleanPortraitRenderer.apply(result, edit: recipe.cleanPortrait) }
         let retouchColorSpace = result.colorSpace?.model == .rgb ? result.colorSpace : CGColorSpace(name: CGColorSpace.sRGB)
         var pixels = try RetouchBitmap.pixels(result, colorSpace: retouchColorSpace)
         var donors: [URL: RetouchPixels] = [:]
@@ -330,7 +330,7 @@ public enum PhotoRenderer {
                     defer { if access { resolved.stopAccessingSecurityScopedResource() } }
                     guard FileManager.default.isReadableFile(atPath: resolved.path) else { throw RetouchError.donorUnavailable }
                     var donorRecipe = recipe
-                    donorRecipe.retouchStrokes = []; donorRecipe.faceRegions = []; donorRecipe.eyeRegions = []; donorRecipe.lightingMask = nil; donorRecipe.localColor = nil
+                    donorRecipe.retouchStrokes = []; donorRecipe.cleanPortrait = nil; donorRecipe.faceRegions = []; donorRecipe.eyeRegions = []; donorRecipe.lightingMask = nil; donorRecipe.localColor = nil
                     let donorImage = try renderUncropped(url: resolved, recipe: donorRecipe, maximumDimension: maximumDimension)
                     let baseAspect = Double(result.width)/Double(result.height), donorAspect = Double(donorImage.width)/Double(donorImage.height)
                     guard abs(baseAspect/donorAspect - 1) < 0.01 else { throw RetouchError.donorSizeMismatch }
@@ -340,7 +340,7 @@ public enum PhotoRenderer {
             }
             pixels = try RetouchEngine.apply(stroke, to: pixels, donor: donorPixels)
         }
-        return try RetouchBitmap.image(pixels, colorSpace: retouchColorSpace)
+        return try CleanPortraitRenderer.apply(RetouchBitmap.image(pixels, colorSpace: retouchColorSpace), edit: recipe.cleanPortrait)
     }
     private static func exposureBlend(_ image: CIImage, mask: CIImage, ev: Double) throws -> CIImage {
         let filter = CIFilter.exposureAdjust(); filter.inputImage = image; filter.ev = Float(max(-3, min(3, ev)))
