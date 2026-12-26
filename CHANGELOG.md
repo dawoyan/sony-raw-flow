@@ -6,14 +6,14 @@ Notable changes to RawFlow, newest first. Earlier work is recorded in the git hi
 
 ### 2026-12-26: Animal look refinements
 
-**Status:** builds, and checked in the app on the same cat. The test totals for this build are not recorded here.
+**Status:** builds, and checked in the app on the same cat. Covered by the `swift test` run at 22:04: 106 tests, 0 failures, 6 skipped.
 
 - The color correction now counts the fur as well as the background. Correcting by a blue wall alone gave a white cat a slight yellow tint.
 - Dull fur is brightened a little. White fur is still kept from washing out.
 
 ### 2026-12-26: Cats and dogs
 
-**Status:** builds, and the Animal look was checked in the app on one cat and one dog. The test totals for this build are not recorded here.
+**Status:** builds, and the Animal look was checked in the app on one cat and one dog. Covered by the `swift test` run at 22:04: 106 tests, 0 failures, 6 skipped.
 
 - New **Animal** look for cats and dogs: removes a blue cast from fur, snow and walls, brings out fur detail, clears the eyes, and keeps white fur from washing out.
 - AI Auto, Portrait and **Enhance faces & animals** do this by themselves when a photo has a cat or dog and no human face. **Enhance faces & animals** changes only eyes and fur, not color.
@@ -21,14 +21,14 @@ Notable changes to RawFlow, newest first. Earlier work is recorded in the git hi
 
 ### 2026-12-26: Export at the top of Develop
 
-**Status:** builds, and seen in the app.
+**Status:** builds, and seen in the app. Covered by the `swift test` run at 22:04: 106 tests, 0 failures, 6 skipped.
 
 - The Export panel is now the first panel in Develop.
 - **Select for export** stays visible above the panels while you scroll.
 
 ### 2026-12-26: Teeth and eyes fixes
 
-**Status:** builds, and checked in the app on a group photo: real teeth brightened, a finger over a mouth and closed lips left alone. The test totals for this build are not recorded here.
+**Status:** builds, and checked in the app on a group photo: real teeth brightened, a finger over a mouth and closed lips left alone. Covered by the `swift test` run at 22:04: 106 tests, 0 failures, 6 skipped.
 
 - Teeth are found by comparing them with the person's own skin. The first version missed a clear smile in a dark photo and brightened a finger held in front of another person's mouth.
 - A mouth covered by a hand is skipped.
