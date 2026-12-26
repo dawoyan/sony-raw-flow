@@ -146,3 +146,7 @@ Right-click a photo in the filmstrip or Library, or select several and click **D
 After import, Apple Vision looks at each photo on this Mac and suggests tags; photos already in the catalog are tagged too. Edit them in the Library side panel or in Develop's **Tags** panel. The Library search finds tags as well as file names, and every word must match. Exported JPEGs carry the tags as IPTC keywords, which Spotlight and other photo apps can search. RAW originals are not modified.
 
 Exports are named by capture date and first tag, such as `2026-12-23_11-26-48_dog.jpg`; photos taken in the same second get a number. RawFlow remembers the last export folder, and separately the last folder used for merges.
+
+### Render and export failures
+
+Exports and previews report rendering errors instead of silently omitting edits. RAW rendering requires a working CIRAWFilter decoder; an embedded preview is not substituted. Failed files are reported individually during batch export.

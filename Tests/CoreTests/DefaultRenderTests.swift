@@ -76,6 +76,35 @@ final class DefaultRenderTests: XCTestCase {
         XCTAssertLessThan(after[0], before[0])
     }
 
+    func testExportDoesNotIgnoreMissingHealingDonor() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let provider = try XCTUnwrap(CGDataProvider(data: Data([UInt8](repeating: 128, count: 16 * 16 * 4)) as CFData))
+        let image = try XCTUnwrap(CGImage(width: 16, height: 16, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 64, space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)); CGImageDestinationAddImage(writer, image, nil); XCTAssertTrue(CGImageDestinationFinalize(writer))
+        var recipe = EditRecipe(); recipe.retouchStrokes = [RetouchStroke(points: [MaskPoint(x: 0.5, y: 0.5)], size: 0.2, hardness: 1, strength: 1, donorURL: URL(fileURLWithPath: "/nonexistent/portrait-donor.png"))]
+        XCTAssertThrowsError(try PhotoRenderer.render(url: url, recipe: recipe)) { error in XCTAssertTrue(error is RetouchError) }
+    }
+
+    func testInvalidRAWDoesNotExportPreview() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".arw")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("not a raw".utf8).write(to: url)
+        XCTAssertThrowsError(try PhotoRenderer.render(url: url, recipe: EditRecipe())) { error in XCTAssertEqual(error as? RenderError, .rawDecodeUnavailable) }
+    }
+
+    func testCancellationIsNotSwallowed() async throws {
+        let task = Task { () throws -> CGImage in
+            while !Task.isCancelled { await Task.yield() }
+            return try PhotoRenderer.render(url: URL(fileURLWithPath: "/missing.png"), recipe: EditRecipe())
+        }
+        task.cancel()
+        do { _ = try await task.value; XCTFail("Expected cancellation") }
+        catch is CancellationError { }
+        catch { XCTFail("Unexpected error: \(error)") }
+    }
+
     func testNeutralRecipeAndOldRecipeDefaults() throws {
         let old = try JSONDecoder().decode(EditRecipe.self, from: Data("{\"version\":1}".utf8))
         XCTAssertEqual(old.exposure, 0)

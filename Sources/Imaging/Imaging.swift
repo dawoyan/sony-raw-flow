@@ -7,11 +7,12 @@ import Metal
 import Core
 
 public enum RenderError: LocalizedError {
-    case cannotDecode, cannotRender
+    case cannotDecode, cannotRender, rawDecodeUnavailable
     public var errorDescription: String? {
         switch self {
         case .cannotDecode: return "This photo could not be decoded. Check that the drive is connected and the format is supported."
         case .cannotRender: return "This photo could not be rendered."
+        case .rawDecodeUnavailable: return "The RAW photo could not be decoded; its embedded preview was not exported."
         }
     }
 }
@@ -35,17 +36,14 @@ public enum PhotoRenderer {
 
     /// `maximumDimension` limits the long edge after cropping.
     public static func render(url: URL, recipe: EditRecipe, maximumDimension: CGFloat = 1600) throws -> CGImage {
+        try Task.checkCancellation()
         if isUnedited(recipe) {
             if url.pathExtension.lowercased() == "arw" {
                 return try renderPlainRAW(url: url, maximumDimension: maximumDimension)
             }
             if let original = renderOriginalRaster(url: url, maximumDimension: maximumDimension) { return original }
         }
-        do {
-            return try CropRenderer.apply(renderUncropped(url: url, recipe: recipe, maximumDimension: maximumDimension), recipe: recipe)
-        } catch {
-            return try renderCPUFallback(url: url, recipe: recipe, maximumDimension: maximumDimension)
-        }
+        return try CropRenderer.apply(renderUncropped(url: url, recipe: recipe, maximumDimension: maximumDimension), recipe: recipe)
     }
 
     /// Plain system RAW rendering, with all per-file CIRAWFilter defaults intact.
@@ -66,13 +64,7 @@ public enum PhotoRenderer {
                 return PlainRAWRenderResult(image: image, backend: "CIRAWFilter per-file defaults")
             }
         }
-        if let image = try? imageIOSystemDecode(url: url, maximumDimension: maximumDimension), hasVisiblePixels(image) {
-            return PlainRAWRenderResult(image: image, backend: "ImageIO Apple RAW defaults (CIRAWFilter graph unavailable in this runtime)")
-        }
-        if let preview = embeddedCameraPreview(url: url, maximumDimension: maximumDimension), hasVisiblePixels(preview) {
-            return PlainRAWRenderResult(image: preview, backend: "Embedded camera preview (RAW decoder unavailable in this runtime)")
-        }
-        throw RenderError.cannotRender
+        throw RenderError.rawDecodeUnavailable
     }
 
     private static func hasVisiblePixels(_ image: CGImage) -> Bool {
@@ -184,7 +176,8 @@ public enum PhotoRenderer {
         let image: CIImage
         // RAW exposure works best before the tone curve; the rest is applied as plain gain.
         var appliedExposure = 0.0
-        if url.pathExtension.lowercased() == "arw", let raw = CIRAWFilter(imageURL: url) {
+        if url.pathExtension.lowercased() == "arw" {
+            guard let raw = CIRAWFilter(imageURL: url) else { throw RenderError.rawDecodeUnavailable }
             if !recipe.lensCorrection && raw.isLensCorrectionSupported { raw.isLensCorrectionEnabled = false }
             appliedExposure = max(-5, min(5, recipe.exposure))
             raw.exposure = Float(appliedExposure)
