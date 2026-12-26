@@ -203,6 +203,12 @@ public enum PhotoMerger {
     // MARK: Reference choice
 
     private static func chooseReference(mode: MergeMode, stops: [Double], middle: Double, thumbnails: [GrayImage], previews: [GrayImage]) -> Int {
+        if mode == .hdr {
+            return stops.indices.min { a, b in
+                let da = abs(stops[a] - middle), db = abs(stops[b] - middle)
+                return da == db ? previews[a].sharpness > previews[b].sharpness : da < db
+            } ?? 0
+        }
         let scores = stops.indices.map { index -> Double in
             let distance = abs(stops[index] - middle)
             let exposed = max(0.01, thumbnails[index].fractionWellExposed)
