@@ -4,6 +4,21 @@ Notable changes to RawFlow, newest first. Earlier work is recorded in the git hi
 
 ## Unreleased
 
+### 2026-12-26: Cats and dogs
+
+**Status:** builds, and the Animal look was checked in the app on one cat and one dog. The test totals for this build are not recorded here.
+
+- New **Animal** look for cats and dogs: removes a blue cast from fur, snow and walls, brings out fur detail, clears the eyes, and keeps white fur from washing out.
+- AI Auto, Portrait and **Enhance faces & animals** do this by themselves when a photo has a cat or dog and no human face. **Enhance faces & animals** changes only eyes and fur, not color.
+- Animal eye areas now follow the size of the head. They had one fixed size, which covered most of a distant animal's face.
+
+### 2026-12-26: Export at the top of Develop
+
+**Status:** builds, and seen in the app.
+
+- The Export panel is now the first panel in Develop.
+- **Select for export** stays visible above the panels while you scroll.
+
 ### 2026-12-26: Teeth and eyes fixes
 
 **Status:** builds, and checked in the app on a group photo: real teeth brightened, a finger over a mouth and closed lips left alone. The test totals for this build are not recorded here.

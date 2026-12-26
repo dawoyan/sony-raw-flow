@@ -127,11 +127,12 @@ public enum SubjectVision {
         let buffer = try observation.generateScaledMaskForImage(forInstances: observation.allInstances, from: handler)
         let (width, height, bytes) = try copyMask(buffer)
         let eyes = (animal.results ?? []).flatMap { observation -> [FaceRegion] in
-            [VNAnimalBodyPoseObservation.JointName.leftEye, .rightEye].compactMap { name in
-                guard let point = try? observation.recognizedPoint(name), point.confidence >= 0.3 else { return nil }
-                let x = Double(point.location.x), y = Double(point.location.y)
-                return FaceRegion(x: max(0, x - 0.025), y: max(0, y - 0.025), width: 0.05, height: 0.05)
+            func point(_ name: VNAnimalBodyPoseObservation.JointName) -> CGPoint? {
+                guard let found = try? observation.recognizedPoint(name), found.confidence >= 0.3 else { return nil }
+                return found.location
             }
+            return AnimalDetail.eyeRegions(left: point(.leftEye), right: point(.rightEye), nose: point(.nose),
+                                           aspect: Double(image.width) / Double(max(1, image.height)))
         }
         return SubjectVisionResult(mask: SubjectMaskAdjustment(width: width, height: height, mask: bytes), animalEyeRegions: eyes)
     }

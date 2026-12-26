@@ -1849,14 +1849,17 @@ private struct DevelopView: View {
         }
     }
     private var developSidebar: some View {
+        VStack(spacing: 0) {
+        exportCheckbox
+        Divider()
         ScrollView {
         VStack(alignment: .leading, spacing: 12) {
+            exportSection
             developRating
             autoSection
             faceSection
             toneDiagnosticsSection
             Divider()
-            exportSection
             tagSection
             presetSection
             cropSection
@@ -1868,7 +1871,15 @@ private struct DevelopView: View {
             detailSection
             Text("Changes are saved as a recipe. The original stays untouched.").font(.caption).foregroundStyle(.secondary)
         }.padding().frame(width: 270)
+        }
         }.frame(width: 285)
+    }
+    /// Stays above the scrolling panels, so a photo can be marked from anywhere in Develop.
+    private var exportCheckbox: some View {
+        Toggle("Select for export", isOn: Binding(get: { asset.exportSelected == true }, set: { value in asset.exportSelected = value; saveMetadata() }))
+            .font(.headline)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal).padding(.vertical, 10)
     }
     @ViewBuilder private var developRating: some View {
         HStack(spacing: 5) {
@@ -2045,7 +2056,6 @@ private struct DevelopView: View {
                 .disabled(!initialized || exportingPhoto || portraitPreview != nil)
             if exportingPhoto { ProgressView("Exporting photo…") }
             if !photoExportMessage.isEmpty { Text(photoExportMessage).font(.caption).foregroundStyle(.secondary) }
-            Toggle("Select for export", isOn: Binding(get: { asset.exportSelected == true }, set: { value in asset.exportSelected = value; saveMetadata() }))
         }
     }
     private var tagSection: some View {
@@ -2066,11 +2076,11 @@ private struct DevelopView: View {
         }
     }
     private var faceSection: some View {
-        DevelopSection("Face", icon: "face.smiling", id: "face", initiallyExpanded: true) {
+        DevelopSection("Faces & animals", icon: "face.smiling", id: "face", initiallyExpanded: true) {
             HStack {
-                Button { enhanceFaces() } label: { Label("Enhance faces", systemImage: "sparkles") }
+                Button { enhanceFaces() } label: { Label("Enhance faces & animals", systemImage: "sparkles") }
                     .disabled(faceWorking || !initialized)
-                    .help("Finds faces, eyes and teeth on this Mac and improves them gently")
+                    .help("Finds people, cats and dogs on this Mac and improves their eyes, visible teeth, skin or fur")
                 if faceWorking { ProgressView().controlSize(.small) }
             }
             if !faceMessage.isEmpty { Text(faceMessage).font(.caption).foregroundStyle(.secondary) }
@@ -2090,38 +2100,49 @@ private struct DevelopView: View {
         next.faceRegions = []; next.faceSmoothing = 0; next.faceBrightness = 0
         next.eyeRegions = []; next.eyeLight = 0; next.eyeClarity = 0
         next.teethRegions = []; next.teethWhitening = 0
+        // Without a human face, texture and clarity came from the animal's fur.
+        if recipe.faceRegions.isEmpty { next.subjectMask?.texture = 0; next.subjectMask?.clarity = 0 }
         recipe = next; faceMessage = ""
     }
     private func enhanceFaces() {
         guard !faceWorking else { return }
-        faceWorking = true; faceMessage = "Finding faces, eyes and teeth…"
+        faceWorking = true; faceMessage = "Finding faces and animals…"
         let requestID = asset.id, url = asset.sourceURL, bookmark = asset.bookmark
         Task {
-            let detail = await Task.detached(priority: .userInitiated) { () -> PortraitDetail? in
+            let found = await Task.detached(priority: .userInitiated) { () -> (people: PortraitDetail?, animal: AnimalDetail?) in
                 var stale = false
                 let resolved = bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? url
                 let access = resolved.startAccessingSecurityScopedResource()
                 defer { if access { resolved.stopAccessingSecurityScopedResource() } }
-                guard let image = try? PhotoRenderer.render(url: resolved, recipe: EditRecipe(), maximumDimension: 1600) else { return nil }
-                return PortraitDetail.detect(in: image)
+                guard let image = try? PhotoRenderer.render(url: resolved, recipe: EditRecipe(), maximumDimension: 1600) else { return (nil, nil) }
+                let people = PortraitDetail.detect(in: image)
+                return (people, people == nil ? AnimalDetail.detect(in: image) : nil)
             }.value
             faceWorking = false
             guard asset.id == requestID else { faceMessage = ""; return }
-            guard let detail else { faceMessage = "No face was found in this photo."; return }
             var next = recipe
-            detail.enhanceFaces(in: &next, smoothing: 0.25)
+            if let people = found.people {
+                people.enhanceFaces(in: &next, smoothing: 0.25)
+                faceMessage = Self.faceSummary(people)
+            } else if let animal = found.animal {
+                animal.enhance(in: &next)
+                faceMessage = Self.animalSummary(animal)
+            } else { faceMessage = "No face, cat or dog was found in this photo."; return }
             recipe = next; showOriginal = false
-            faceMessage = Self.faceSummary(detail)
         }
     }
     private static func faceSummary(_ detail: PortraitDetail) -> String {
         let faces = detail.faces.count == 1 ? "1 face" : "\(detail.faces.count) faces"
         return detail.teeth.isEmpty ? "Improved \(faces). No visible teeth were found." : "Improved \(faces), including eyes and teeth."
     }
+    private static func animalSummary(_ animal: AnimalDetail) -> String {
+        let animals = animal.count == 1 ? "a cat or dog" : "\(animal.count) animals"
+        return animal.eyes.isEmpty ? "Improved \(animals): fur detail. Eyes were not clear enough to adjust." : "Improved \(animals): fur detail and eyes."
+    }
     private var presetSection: some View {
         DevelopSection("Presets", icon: "camera.filters", id: "presets") {
             HStack {
-                Button("Portrait") { autoLight(portrait: true) }.disabled(autoLightWorking || !initialized)
+                Button("Portrait") { autoLight(.portrait) }.disabled(autoLightWorking || !initialized)
                     .help("Measures this photo as AI Auto does, then corrects skin color, softens skin and clears the eyes")
                 Button("Landscape") { applyLook("Landscape") }
                 Button("B&W") { applyLook("B&W") }
@@ -2131,6 +2152,10 @@ private struct DevelopView: View {
                 Button("iPhone") { applyLook("iPhone") }
                 Button("Pixel") { applyLook("Pixel") }
                 Button("Sony") { applyLook("Sony") }
+            }
+            HStack {
+                Button("Animal") { autoLight(.animal) }.disabled(autoLightWorking || !initialized)
+                    .help("For cats and dogs: neutral fur color, fur detail and clear eyes")
                 Button("Snow Portrait") { applyLook("Snow Portrait") }
             }
             Text("Creative interpretations, not official camera profiles.").font(.caption).foregroundStyle(.secondary)
@@ -2839,54 +2864,67 @@ private struct DevelopView: View {
         restored.whiteBalanceRed = previous.whiteBalanceRed; restored.whiteBalanceGreen = previous.whiteBalanceGreen; restored.whiteBalanceBlue = previous.whiteBalanceBlue
         restored.temperature = previous.temperature; restored.tint = previous.tint; restored.vibrance = previous.vibrance; restored.saturation = previous.saturation
         restored.hueSaturation = previous.hueSaturation; restored.subjectMask = previous.subjectMask
+        restored.sharpening = previous.sharpening
         restored.faceRegions = previous.faceRegions; restored.faceSmoothing = previous.faceSmoothing
         restored.eyeRegions = previous.eyeRegions; restored.eyeLight = previous.eyeLight; restored.eyeClarity = previous.eyeClarity
         restored.teethRegions = previous.teethRegions; restored.teethWhitening = previous.teethWhitening
         recipe = restored; beforeAutoLight = nil; autoLightMessage = "Auto undone."
     }
 
-    private func autoLight(portrait: Bool = false) {
+    private func autoLight(_ style: AutoStyle = .light) {
         guard !autoLightWorking else { return }
         autoLightWorking = true
         autoLightMessage = "Analyzing photo and subject on this Mac…"
         let requestID = asset.id, url = asset.sourceURL, bookmark = asset.bookmark
         let startingRecipe = recipe
         Task {
-            let analysis = await Task.detached(priority: .userInitiated) { () -> (result: AutoEnhanceResult, detail: PortraitDetail?)? in
+            let analysis = await Task.detached(priority: .userInitiated) { () -> (result: AutoEnhanceResult, detail: PortraitDetail?, animal: AnimalDetail?)? in
                 var stale = false
                 let resolved = bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? url
                 let access = resolved.startAccessingSecurityScopedResource()
                 defer { if access { resolved.stopAccessingSecurityScopedResource() } }
                 guard let image = try? PhotoRenderer.render(url: resolved, recipe: EditRecipe(), maximumDimension: 1200) else { return nil }
                 guard let result = AutoEnhanceResult.estimate(image) else { return nil }
-                return (result, PortraitDetail.detect(in: image))
+                let detail = style == .animal ? nil : PortraitDetail.detect(in: image)
+                return (result, detail, detail == nil ? AnimalDetail.detect(in: image) : nil)
             }.value
             autoLightWorking = false
             guard asset.id == requestID else { return }
             guard recipe == startingRecipe else { autoLightMessage = "Edits changed during analysis. Try again."; return }
             guard let analysis else { autoLightMessage = "Could not analyze this photo."; return }
             let suggestion = analysis.result
-            if portrait {
+            if style == .animal, analysis.animal == nil { autoLightMessage = "No cat or dog was found in this photo."; return }
+            if style != .light {
                 // Like the other looks, this replaces current adjustments; Undo restores them.
                 var next = EditRecipe()
                 next.crop = recipe.crop; next.straighten = recipe.straighten; next.cleanPortrait = recipe.cleanPortrait
-                suggestion.applyingPortrait(to: &next, detail: analysis.detail)
+                if let animal = analysis.animal { suggestion.applyingAnimal(to: &next, animal: animal) }
+                else { suggestion.applyingPortrait(to: &next, detail: analysis.detail) }
                 beforeAutoLight = nil
                 recipe = next
                 showOriginal = false
+                if let animal = analysis.animal { autoLightMessage = Self.animalSummary(animal); return }
                 autoLightMessage = analysis.detail == nil ? "Portrait applied; no face was found, so only light and color changed." : "Portrait applied: light, skin, eyes and any visible teeth."
                 return
             }
             beforeAutoLight = recipe
             var updated = recipe
-            suggestion.applying(to: &updated)
+            if let animal = analysis.animal {
+                suggestion.applyingAnimal(to: &updated, animal: animal)
+                if !startingRecipe.eyeRegions.isEmpty {
+                    updated.eyeRegions = startingRecipe.eyeRegions
+                    updated.eyeLight = startingRecipe.eyeLight; updated.eyeClarity = startingRecipe.eyeClarity
+                }
+            } else { suggestion.applying(to: &updated) }
             // Eyes and teeth only; face edits made earlier are kept.
             if let detail = analysis.detail, updated.faceRegions.isEmpty, updated.eyeRegions.isEmpty {
                 detail.enhanceFaces(in: &updated, smoothing: 0)
             }
             recipe = updated
             showOriginal = false
-            if startingRecipe.subjectMask != nil {
+            if let animal = analysis.animal {
+                autoLightMessage = Self.animalSummary(animal)
+            } else if startingRecipe.subjectMask != nil {
                 autoLightMessage = "Auto applied; your existing subject mask was kept."
             } else if suggestion.subject != nil {
                 autoLightMessage = "Auto applied with on-device subject detection."
@@ -2978,7 +3016,7 @@ private struct DevelopView: View {
                     recipe.eyeRegions = detected.animalEyeRegions
                     recipe.eyeLight = 0; recipe.eyeClarity = 0
                 }
-                subjectMaskMessage = detected.animalEyeRegions.isEmpty ? "Subject mask ready." : "Subject mask ready. Animal eyes were found; raise Eye light under Face."
+                subjectMaskMessage = detected.animalEyeRegions.isEmpty ? "Subject mask ready." : "Subject mask ready. Animal eyes were found; raise Eye light under Faces & animals."
                 showOriginal = false
             case .failure(let error): subjectMaskMessage = error.localizedDescription
             }
@@ -3070,6 +3108,7 @@ private struct DevelopView: View {
 
 
 private enum RetouchMode { case heal, remove }
+private enum AutoStyle { case light, portrait, animal }
 private struct RetouchDrawingOverlay: View {
     @Binding var strokes: [RetouchStroke]
     let brushSize: Double, hardness: Double, strength: Double
