@@ -1,7 +1,7 @@
 import Foundation
 
 public enum MediaKind: String, Codable, CaseIterable, Sendable {
-    case raw, jpeg, heif, video
+    case raw, jpeg, heif, tiff, video
 }
 
 public enum PickFlag: String, Codable, Sendable {
@@ -24,18 +24,77 @@ public struct MaskPoint: Codable, Hashable, Sendable {
     public init(x: Double, y: Double) { self.x = x; self.y = y }
 }
 
+/// A normalized input/output point in the optional luminance tone curve.
 public struct ToneCurvePoint: Codable, Hashable, Sendable {
     public var input: Double
     public var output: Double
     public init(input: Double, output: Double) { self.input = input; self.output = output }
 }
+
+public struct SubjectMaskAdjustment: Codable, Hashable, Sendable {
+    public var width: Int
+    public var height: Int
+    /// One 8-bit mask sample per pixel, row-major, top-left origin.
+    public var mask: Data
+    public var inverted: Bool
+    public var feather: Double
+    public var exposure: Double
+    public var shadows: Double
+    public var contrast: Double
+    public var saturation: Double
+    public var texture: Double
+    public var clarity: Double
+    public init(width: Int, height: Int, mask: Data, inverted: Bool = false, feather: Double = 0.015, exposure: Double = 0, shadows: Double = 0, contrast: Double = 1, saturation: Double = 1, texture: Double = 0, clarity: Double = 0) {
+        self.width = width; self.height = height; self.mask = mask; self.inverted = inverted
+        self.feather = feather; self.exposure = exposure; self.shadows = shadows
+        self.contrast = contrast; self.saturation = saturation; self.texture = texture; self.clarity = clarity
+    }
+}
+
+public enum SubjectMaskBrush {
+    public static func apply(_ adjustment: SubjectMaskAdjustment, points: [MaskPoint], diameter: Double, include: Bool) -> SubjectMaskAdjustment {
+        guard adjustment.width > 0, adjustment.height > 0, adjustment.mask.count == adjustment.width * adjustment.height, !points.isEmpty else { return adjustment }
+        var result = adjustment
+        let radius = max(1, Int((max(0.001, diameter) * Double(min(result.width, result.height)) / 2).rounded()))
+        result.mask.withUnsafeMutableBytes { raw in
+            guard let pixels = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for point in points {
+                let cx = Int((max(0, min(1, point.x)) * Double(result.width - 1)).rounded()), cy = Int((max(0, min(1, point.y)) * Double(result.height - 1)).rounded())
+                let lowY = max(0, cy-radius), highY = min(result.height-1, cy+radius)
+                let lowX = max(0, cx-radius), highX = min(result.width-1, cx+radius)
+                guard lowY <= highY, lowX <= highX else { continue }
+                for y in lowY...highY {
+                    for x in lowX...highX {
+                        let dx = Double(x-cx), dy = Double(y-cy), distance = hypot(dx, dy) / Double(radius)
+                        guard distance <= 1 else { continue }
+                        let blend = UInt8(max(0, min(255, ((1 - distance) * 255).rounded())))
+                        let index = y * result.width + x, old = Double(pixels[index])
+                        let target = include ? 255.0 : 0.0
+                        pixels[index] = UInt8(max(0, min(255, (old * (1 - Double(blend)/255) + target * Double(blend)/255).rounded())))
+                    }
+                }
+            }
+        }
+        return result
+    }
+}
 public enum MaskShape: String, Codable, Hashable, Sendable, CaseIterable {
-    case oval, rectangle, brush
+    case oval, rectangle, brush, linearGradient
 }
 public struct LightingMask: Codable, Hashable, Sendable {
     public var shape: MaskShape
     public var points: [MaskPoint]
     public init(shape: MaskShape, points: [MaskPoint]) { self.shape = shape; self.points = points }
+}
+
+public struct LocalColorAdjustment: Codable, Hashable, Sendable {
+    public var contrast: Double = 1
+    public var highlights: Double = 0
+    public var shadows: Double = 0
+    public var temperature: Double = 0
+    public var tint: Double = 0
+    public var saturation: Double = 1
+    public init() {}
 }
 
 /// Brush points use normalized top-left image coordinates. The optional donor
@@ -56,55 +115,13 @@ public struct RetouchStroke: Codable, Hashable, Sendable {
 }
 
 /// Versioned, non-destructive edit settings. The original file is never changed.
-public struct SubjectMaskAdjustment: Codable, Hashable, Sendable {
-    public var width: Int
-    public var height: Int
-    public var mask: Data
-    public var inverted: Bool
-    public var feather: Double
-    public var exposure: Double
-    public var shadows: Double
-    public var contrast: Double
-    public var saturation: Double
-    public var texture: Double
-    public var clarity: Double
-    public init(width: Int, height: Int, mask: Data, inverted: Bool = false, feather: Double = 0.015, exposure: Double = 0, shadows: Double = 0, contrast: Double = 1, saturation: Double = 1, texture: Double = 0, clarity: Double = 0) {
-        self.width = width; self.height = height; self.mask = mask; self.inverted = inverted
-        self.feather = feather; self.exposure = exposure; self.shadows = shadows; self.contrast = contrast
-        self.saturation = saturation; self.texture = texture; self.clarity = clarity
-    }
-}
-
-public enum SubjectMaskBrush {
-    public static func apply(_ adjustment: SubjectMaskAdjustment, points: [MaskPoint], diameter: Double, include: Bool) -> SubjectMaskAdjustment {
-        guard adjustment.width > 0, adjustment.height > 0, adjustment.mask.count == adjustment.width * adjustment.height, !points.isEmpty else { return adjustment }
-        var result = adjustment
-        let radius = max(1, Int((max(0.001, diameter) * Double(min(result.width, result.height)) / 2).rounded()))
-        result.mask.withUnsafeMutableBytes { raw in
-            guard let pixels = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for point in points {
-                let cx = Int((max(0, min(1, point.x)) * Double(result.width - 1)).rounded()), cy = Int((max(0, min(1, point.y)) * Double(result.height - 1)).rounded())
-                let lowY = max(0, cy-radius), highY = min(result.height-1, cy+radius)
-                let lowX = max(0, cx-radius), highX = min(result.width-1, cx+radius)
-                guard lowY <= highY, lowX <= highX else { continue }
-                for y in lowY...highY { for x in lowX...highX {
-                    let distance = hypot(Double(x-cx), Double(y-cy)) / Double(radius)
-                    guard distance <= 1 else { continue }
-                    let blend = Double(max(0, min(255, ((1-distance)*255).rounded()))) / 255
-                    let index = y * result.width + x, target = include ? 255.0 : 0.0
-                    pixels[index] = UInt8(max(0, min(255, (Double(pixels[index])*(1-blend)+target*blend).rounded())))
-                } }
-            }
-        }
-        return result
-    }
-}
-
 public struct EditRecipe: Codable, Hashable, Sendable {
     public var version: Int
     public var exposure: Double
     public var contrast: Double
     public var saturation: Double
+
+    // Added as neutral-by-default recipe fields so existing catalogs remain visually stable.
     public var whites: Double = 0
     public var blacks: Double = 0
     public var midtones: Double = 0
@@ -138,7 +155,12 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     public var localExposure: Double = 0
     public var maskFeather: Double = 0.25
     public var lightingMask: LightingMask?
+    public var localColor: LocalColorAdjustment?
     public var retouchStrokes: [RetouchStroke] = []
+    /// Nil keeps the whole photo.
+    public var crop: CropRegion?
+    /// Degrees, clockwise.
+    public var straighten: Double = 0
 
     public init(version: Int = 1, exposure: Double = 0, contrast: Double = 1, saturation: Double = 1) {
         self.version = version
@@ -148,7 +170,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, exposure, contrast, saturation, whites, blacks, midtones, blackPointRed, blackPointGreen, blackPointBlue, whiteBalanceRed, whiteBalanceGreen, whiteBalanceBlue, dehaze, hueSaturation, toneCurve, subjectMask, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, eyeLight, cornerExposure, localExposure, maskFeather, lightingMask, retouchStrokes
+        case version, exposure, contrast, saturation, whites, blacks, midtones, blackPointRed, blackPointGreen, blackPointBlue, whiteBalanceRed, whiteBalanceGreen, whiteBalanceBlue, dehaze, hueSaturation, toneCurve, subjectMask, highlights, shadows, temperature, tint, vibrance, sharpening, noiseReduction, fringeReduction, lensCorrection, faceSmoothing, faceRegions, eyeRegions, faceBrightness, eyeClarity, eyeLight, cornerExposure, localExposure, maskFeather, lightingMask, localColor, retouchStrokes, crop, straighten
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -166,8 +188,8 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         whiteBalanceGreen = try c.decodeIfPresent(Double.self, forKey: .whiteBalanceGreen) ?? 1
         whiteBalanceBlue = try c.decodeIfPresent(Double.self, forKey: .whiteBalanceBlue) ?? 1
         dehaze = try c.decodeIfPresent(Double.self, forKey: .dehaze) ?? 0
-        let hue = try c.decodeIfPresent([Double].self, forKey: .hueSaturation) ?? []
-        hueSaturation = Array((hue + Array(repeating: 0, count: 8)).prefix(8))
+        let decodedHue = try c.decodeIfPresent([Double].self, forKey: .hueSaturation) ?? []
+        hueSaturation = Array((decodedHue + Array(repeating: 0, count: 8)).prefix(8))
         toneCurve = try c.decodeIfPresent([ToneCurvePoint].self, forKey: .toneCurve) ?? []
         subjectMask = try c.decodeIfPresent(SubjectMaskAdjustment.self, forKey: .subjectMask)
         highlights = try c.decodeIfPresent(Double.self, forKey: .highlights) ?? 0
@@ -189,6 +211,10 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         localExposure = try c.decodeIfPresent(Double.self, forKey: .localExposure) ?? 0
         maskFeather = try c.decodeIfPresent(Double.self, forKey: .maskFeather) ?? 0.25
         lightingMask = try c.decodeIfPresent(LightingMask.self, forKey: .lightingMask)
+        localColor = try c.decodeIfPresent(LocalColorAdjustment.self, forKey: .localColor)
         retouchStrokes = try c.decodeIfPresent([RetouchStroke].self, forKey: .retouchStrokes) ?? []
+        crop = try c.decodeIfPresent(CropRegion.self, forKey: .crop)
+        straighten = try c.decodeIfPresent(Double.self, forKey: .straighten) ?? 0
     }
+
 }

@@ -19,6 +19,8 @@ public final class CatalogAsset {
     public var cullReasons: String?
     public var cullReviewed: Bool?
     public var processed: Bool?
+    /// See PhotoTags. Nil until the photo has been analyzed.
+    public var tags: String?
 
     public init(sourceURL: URL, mediaKind: MediaKind, bookmark: Data? = nil, captureDate: Date? = nil) throws {
         self.id = UUID()
@@ -36,6 +38,8 @@ public final class CatalogAsset {
     public func recipe() throws -> EditRecipe {
         try JSONDecoder().decode(EditRecipe.self, from: recipeJSON)
     }
+
+    public var tagList: [String] { PhotoTags.parse(tags ?? "") }
 
     public var isUndevelopedRAW: Bool {
         guard mediaKind == MediaKind.raw.rawValue, let current = try? recipe(), current.version == 1 else { return false }

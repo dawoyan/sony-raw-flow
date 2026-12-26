@@ -31,7 +31,7 @@ This is an early import slice, not a completed milestone. Volume discovery, incr
 
 ## Library preview
 
-Select an imported photo to rate it (1–5), flag it as picked (P) or rejected (X), or clear its flag (U). Use the filter and filename search to narrow the grid, and double-click a thumbnail to open a larger preview. Ratings and flags are stored in the catalog. The grid, shortcuts, bookmark restoration, and persistence still need hands-on testing in the signed app. Zoom/pan, compare, and auto-cull remain unimplemented.
+Select an imported photo to rate it (1–5), flag it as picked (P) or rejected (X), or clear its flag (U). Use the filter and filename search to narrow the grid, and double-click a thumbnail to open it in Develop (press E for a larger preview). Ratings and flags are stored in the catalog. The grid, shortcuts, bookmark restoration, and persistence still need hands-on testing in the signed app. Zoom/pan, compare, and auto-cull remain unimplemented.
 
 ## Develop preview (experimental)
 
@@ -73,11 +73,11 @@ New copy imports put RAWs in a `RAW` subfolder and other imported media in `Othe
 
 The Library shows an export checkbox on each thumbnail. Export review takes a snapshot of selected assets and initializes its checkboxes from that snapshot; cancelling leaves the catalog selection unchanged. Help → Copy Debug Info includes up to 40 recent recorded actions stored in the app's local preferences across launches. It is not a complete event log and may contain filenames or error paths; review before sharing.
 
-Highlights and Shadows sliders use negative values to darken and positive values to brighten. The displayed Highlights value is the inverse of the legacy stored value. Highlights and shadows now use a consistent tonal curve in both directions, so existing tonal adjustments may look different. The curve direction is covered by numerical tests; Core Image visual output for all sliders still requires verification on a normal Mac app launch.
+The Light sliders run from -100 to 100. Exposure reaches pure white and pure black at its ends. Highlights and Shadows brighten or darken their own tones by a luminance gain that keeps hue. Highlights and Shadows sliders use negative values to darken and positive values to brighten. The displayed Highlights value is the inverse of the legacy stored value. Highlights and shadows now use a consistent tonal curve in both directions, so existing tonal adjustments may look different. The curve direction is covered by numerical tests; Core Image visual output for all sliders still requires verification on a normal Mac app launch.
 
 ### MergeKit prototype
 
-`Packages/MergeKit` contains experimental burst-processing components: linear RGB merging with shared channel decisions, translation-only pyramid alignment, provisional noise estimation, and a macOS RAW decoder that renders regions. These components are not yet connected into a complete merge tool. Rotation, local alignment, robust motion handling, output files and reports remain unfinished. The RAW decoder has not been tested on a Sony file, and the prototype must not be used for actual photo merges. No real-image quality, performance, memory, or source-integrity claims have been verified.
+The Develop merge feature uses `Sources/Imaging/PhotoMerger.swift`, not this package. `Packages/MergeKit` contains experimental burst-processing components: linear RGB merging with shared channel decisions, translation-only pyramid alignment, provisional noise estimation, and a macOS RAW decoder that renders regions. These components are not yet connected into a complete merge tool. Rotation, local alignment, robust motion handling, output files and reports remain unfinished. The RAW decoder has not been tested on a Sony file, and the prototype must not be used for actual photo merges. No real-image quality, performance, memory, or source-integrity claims have been verified.
 
 Run its tests with `swift test --package-path Packages/MergeKit`.
 
@@ -118,3 +118,31 @@ When an import destination contains a file with the same name, RawFlow compares 
 In Develop, choose **Heal brush** or **Remove object**, set brush size, edge hardness and strength, and paint the area. A circular cursor shows the brush diameter, and the pending strokes are shown in red; click **Apply heal** or **Remove painted area**. Develop’s Undo and Redo buttons (Command-Z and Shift-Command-Z) work during the current editing session. Strokes are saved as non-destructive recipe data and are applied when rendering or exporting; original photos are not rewritten.
 
 The default **Automatic nearby texture** option compares nearby patches from the same image and adjusts the sampled patch toward the surrounding tone. It is a local image-matching algorithm, not a trained AI or generative fill. It can work for small, similar textures but may repeat details or produce visible seams, especially around large objects, people, complex backgrounds, or edges. Heal and Remove use the same matching algorithm with different starting brush sizes. For another photo, select an imported image under Sample. The current implementation samples that photo at corresponding positions and provides manual horizontal and vertical shifts; it does **not** automatically align handheld frames. Use similarly framed images, check the result, and undo if it looks wrong. The source photo must remain accessible for future renders and exports. Retouch currently uses an 8-bit RGB intermediate; quality and performance have not been validated on real RAW files.
+
+### Merge photos (experimental)
+
+In Develop's filmstrip, Control- or Command-click photos to select several, or Shift-click to select a range. The bar above the filmstrip then offers:
+
+- **Merge HDR**: for bracketed exposures; keeps detail in both highlights and shadows.
+- **Merge Crisp**: takes the sharpest areas of each photo, for focus stacks or partly blurred bursts.
+- **Merge Best**: weighs exposure and sharpness together, and averages matching areas to reduce noise.
+
+Photos must show the same scene at the same dimensions (2 to 20 photos). One is chosen automatically as the reference: it supplies the framing and everything that moved. The others are aligned to it with Vision. Areas that differ in tone or texture are replaced with the reference photo, developed at each frame's exposure, so a moving subject appears once. Moved areas therefore gain no extra range, sharpness or noise reduction from the other photos. Photos that cannot be aligned are skipped and named. Merging starts from the original files, so existing Develop adjustments are not included.
+
+The result is a new uncompressed 16-bit Display P3 TIFF (about 8 bytes per pixel) that is added to the library and opened in Develop. Originals are never changed. The shaders were checked with simulated brackets, focus stacks and noisy bursts; results on real Sony RAW files still need review.
+
+### Crop, level and panels
+
+In Develop, **Crop & level** has a Crop button, a ratio picker and a Straighten slider (up to 15 degrees either way). The frame stays inside the turned photo, so there are no empty corners. Cropping is saved in the recipe, runs after all other edits, and applies to exports; the original file is not changed. Presets keep the current crop. Return applies the crop, brush or other tool in use and Escape cancels it; neither key leaves Develop.
+
+The Develop controls are grouped into panels that open and close with a click. Each panel's state is remembered.
+
+### Delete from disk
+
+Right-click a photo in the filmstrip or Library, or select several and click **Delete from Disk…**. After confirmation the actual files move to the macOS Trash and their catalog entries are removed. Files used by another catalog entry are kept.
+
+### Tags and export names
+
+After import, Apple Vision looks at each photo on this Mac and suggests tags; photos already in the catalog are tagged too. Edit them in the Library side panel or in Develop's **Tags** panel. The Library search finds tags as well as file names, and every word must match. Exported JPEGs carry the tags as IPTC keywords, which Spotlight and other photo apps can search. RAW originals are not modified.
+
+Exports are named by capture date and first tag, such as `2026-12-23_11-26-48_dog.jpg`; photos taken in the same second get a number. RawFlow remembers the last export folder, and separately the last folder used for merges.

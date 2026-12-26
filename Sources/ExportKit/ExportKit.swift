@@ -9,8 +9,9 @@ public struct ExportItem: Sendable {
     public let sourceURL: URL
     public let bookmark: Data?
     public let recipe: EditRecipe
-    public init(sourceURL: URL, bookmark: Data?, recipe: EditRecipe) {
-        self.sourceURL = sourceURL; self.bookmark = bookmark; self.recipe = recipe
+    public let tags: [String]
+    public init(sourceURL: URL, bookmark: Data?, recipe: EditRecipe, tags: [String] = []) {
+        self.sourceURL = sourceURL; self.bookmark = bookmark; self.recipe = recipe; self.tags = tags
     }
 }
 
@@ -27,12 +28,6 @@ public enum ExportError: LocalizedError {
 }
 
 public enum JPEGExporter {
-    public static func dateFilename(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        return formatter.string(from: date) + ".jpg"
-    }
     /// The caller must explicitly opt into replacement and supply all catalog originals.
     public static func export(_ item: ExportItem, to directory: URL, quality: Double = 0.85, maximumDimension: Int? = 2560, keepMetadata: Bool = true, replaceExisting: Bool = false, protectedOriginals: [URL] = []) throws -> URL {
         if ["mp4", "mov", "mxf"].contains(item.sourceURL.pathExtension.lowercased()) { throw ExportError.unsupportedVideo }
@@ -53,8 +48,11 @@ public enum JPEGExporter {
         try Task.checkCancellation()
         let image = try PhotoRenderer.render(url: source, recipe: item.recipe, maximumDimension: maximumDimension.map { CGFloat(max(1, $0)) } ?? .greatestFiniteMagnitude)
         try Task.checkCancellation()
-        let temp = directory.appendingPathComponent(".rawflow-\(UUID().uuidString).partial")
-        defer { try? FileManager.default.removeItem(at: temp) }
+        // A save panel grants access to the chosen file only, so the sandbox refuses a temporary
+        // file beside it. This system folder is allowed and is on the same volume.
+        let workspace = try? FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destination, create: true)
+        let temp = (workspace ?? directory).appendingPathComponent(".rawflow-\(UUID().uuidString).partial")
+        defer { try? FileManager.default.removeItem(at: workspace ?? temp) }
         guard let writer = CGImageDestinationCreateWithURL(temp as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { throw ExportError.cannotWrite }
         var properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: min(1, max(0, quality)), kCGImagePropertyOrientation: 1]
         if keepMetadata, let imageSource = CGImageSourceCreateWithURL(source as CFURL, nil),
@@ -63,11 +61,21 @@ public enum JPEGExporter {
             properties.merge(metadata) { _, new in new }
         }
         addOriginalFilename(item.sourceURL.lastPathComponent, to: &properties)
+        addTags(item.tags, to: &properties)
         CGImageDestinationAddImage(writer, image, properties as CFDictionary)
         guard CGImageDestinationFinalize(writer) else { throw ExportError.cannotWrite }
         try Task.checkCancellation()
         try publish(temp: temp, destination: destination, source: source, protectedOriginals: protectedOriginals, replaceExisting: replaceExisting)
         return destination
+    }
+
+    /// IPTC keywords are what Finder, Spotlight, Photos and Lightroom search.
+    static func addTags(_ tags: [String], to properties: inout [CFString: Any]) {
+        guard !tags.isEmpty else { return }
+        var iptc = properties[kCGImagePropertyIPTCDictionary] as? [CFString: Any] ?? [:]
+        let existing = iptc[kCGImagePropertyIPTCKeywords] as? [String] ?? []
+        iptc[kCGImagePropertyIPTCKeywords] = PhotoTags.unique(tags + existing)
+        properties[kCGImagePropertyIPTCDictionary] = iptc
     }
 
     static func addOriginalFilename(_ filename: String, to properties: inout [CFString: Any]) {
@@ -105,7 +113,12 @@ public enum JPEGExporter {
     static func publish(temp: URL, destination: URL, source: URL, protectedOriginals: [URL], replaceExisting: Bool) throws {
         try validateDestination(destination, source: source, protectedOriginals: protectedOriginals, replaceExisting: replaceExisting)
         if replaceExisting {
-            guard rename(temp.path, destination.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            if rename(temp.path, destination.path) != 0 {
+                let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+                // Some volumes and sandbox grants only permit a coordinated replacement.
+                guard FileManager.default.fileExists(atPath: destination.path) else { throw POSIXError(code) }
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: temp)
+            }
         } else {
             try FileManager.default.moveItem(at: temp, to: destination)
         }

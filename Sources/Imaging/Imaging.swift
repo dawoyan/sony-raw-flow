@@ -281,7 +281,7 @@ public enum PhotoRenderer {
         }
         if recipe.eyeLight > 0 && !recipe.eyeRegions.isEmpty {
             let mask = try regionMask(recipe.eyeRegions, bounds: output.extent)
-            output = try exposureBlend(output, mask: mask, ev: min(0.25, recipe.eyeLight))
+            output = try exposureBlend(output, mask: mask, ev: min(2, recipe.eyeLight))
         }
         if recipe.cornerExposure != 0 {
             let bounds = output.extent
@@ -293,9 +293,27 @@ public enum PhotoRenderer {
             guard let mask = gradient.outputImage?.cropped(to: bounds) else { throw RenderError.cannotRender }
             output = try exposureBlend(output, mask: mask, ev: recipe.cornerExposure)
         }
-        if let selection = recipe.lightingMask, recipe.localExposure != 0 {
+        if let selection = recipe.lightingMask {
             let mask = try makeMask(selection, bounds: output.extent, feather: recipe.maskFeather)
-            output = try exposureBlend(output, mask: mask, ev: recipe.localExposure)
+            var changed = output
+            if recipe.localExposure != 0 {
+                let filter = CIFilter.exposureAdjust(); filter.inputImage = changed; filter.ev = Float(recipe.localExposure)
+                guard let result = filter.outputImage else { throw RenderError.cannotRender }; changed = result
+            }
+            if let local = recipe.localColor {
+                changed = try ToneAdjustment.apply(changed, highlights: -local.highlights, shadows: local.shadows)
+                let color = CIFilter.colorControls(); color.inputImage = changed
+                color.contrast = Float(local.contrast); color.saturation = Float(local.saturation)
+                guard let adjusted = color.outputImage else { throw RenderError.cannotRender }; changed = adjusted
+                if local.temperature != 0 || local.tint != 0 {
+                    let balance = CIFilter.temperatureAndTint(); balance.inputImage = changed
+                    balance.neutral = CIVector(x: 6500, y: 0)
+                    balance.targetNeutral = CIVector(x: 6500 - local.temperature, y: local.tint)
+                    guard let adjusted = balance.outputImage else { throw RenderError.cannotRender }; changed = adjusted
+                }
+            }
+            let blend = CIFilter.blendWithMask(); blend.inputImage = changed; blend.backgroundImage = output; blend.maskImage = mask
+            guard let result = blend.outputImage else { throw RenderError.cannotRender }; output = result.cropped(to: output.extent)
         }
         if recipe.sharpening > 0 {
             let filter = CIFilter.sharpenLuminance(); filter.inputImage = output; filter.sharpness = Float(recipe.sharpening)
@@ -319,7 +337,7 @@ public enum PhotoRenderer {
                     defer { if access { resolved.stopAccessingSecurityScopedResource() } }
                     guard FileManager.default.isReadableFile(atPath: resolved.path) else { throw RetouchError.donorUnavailable }
                     var donorRecipe = recipe
-                    donorRecipe.retouchStrokes = []; donorRecipe.faceRegions = []; donorRecipe.eyeRegions = []; donorRecipe.lightingMask = nil
+                    donorRecipe.retouchStrokes = []; donorRecipe.faceRegions = []; donorRecipe.eyeRegions = []; donorRecipe.lightingMask = nil; donorRecipe.localColor = nil
                     let donorImage = try renderUncropped(url: resolved, recipe: donorRecipe, maximumDimension: maximumDimension)
                     let baseAspect = Double(result.width)/Double(result.height), donorAspect = Double(donorImage.width)/Double(donorImage.height)
                     guard abs(baseAspect/donorAspect - 1) < 0.01 else { throw RetouchError.donorSizeMismatch }
@@ -380,6 +398,16 @@ public enum PhotoRenderer {
 
     private static func makeMask(_ mask: LightingMask, bounds: CGRect, feather: Double) throws -> CIImage {
         guard !mask.points.isEmpty else { throw RenderError.cannotRender }
+        if mask.shape == .linearGradient {
+            guard mask.points.count >= 2 else { throw RenderError.cannotRender }
+            let a = mask.points[0], b = mask.points[1]
+            let gradient = CIFilter.linearGradient()
+            gradient.point0 = CGPoint(x: bounds.minX + a.x * bounds.width, y: bounds.minY + a.y * bounds.height)
+            gradient.point1 = CGPoint(x: bounds.minX + b.x * bounds.width, y: bounds.minY + b.y * bounds.height)
+            gradient.color0 = .white; gradient.color1 = .black
+            guard let image = gradient.outputImage else { throw RenderError.cannotRender }
+            return image.cropped(to: bounds)
+        }
         let scale = min(1, 1024 / max(bounds.width, bounds.height))
         let width = max(1, Int(bounds.width * scale)), height = max(1, Int(bounds.height * scale))
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { throw RenderError.cannotRender }

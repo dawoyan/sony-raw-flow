@@ -67,3 +67,80 @@ public enum ToneDiagnostics {
         return ToneAnalysis(histogram: histogram, warnings: warnings, clippedFraction: clippedFraction, lowLumaPercentile: p001)
     }
 }
+
+/// A conservative automatic starting point for the existing Light controls.
+public struct AutoLightSuggestion: Sendable {
+    public let exposure: Double
+    public let contrast: Double
+    public let highlights: Double
+    public let shadows: Double
+    public let whites: Double
+    public let blacks: Double
+
+    public static func estimate(histogram: [Int]) -> AutoLightSuggestion? {
+        guard histogram.count > 1, histogram.allSatisfy({ $0 >= 0 }) else { return nil }
+        let total = histogram.reduce(0.0) { $0 + Double($1) }
+        guard total > 0 else { return nil }
+        func percentile(_ fraction: Double) -> Double {
+            var cumulative = 0.0
+            for (index, count) in histogram.enumerated() {
+                cumulative += Double(count)
+                if cumulative >= total * fraction {
+                    return (Double(index) + 0.5) / Double(histogram.count)
+                }
+            }
+            return 1
+        }
+        func clamp(_ value: Double, _ low: Double, _ high: Double) -> Double { min(high, max(low, value)) }
+        let low = percentile(0.05), median = percentile(0.5), high = percentile(0.95)
+        // Bright backgrounds (snow, sky, backlighting) must not darken a dark subject.
+        // Use only modest exposure changes and reserve darkening for uniformly bright scenes.
+        let rawExposure = log2(0.42 / max(0.04, median)) * 0.55
+        let exposure = clamp(rawExposure, low > 0.35 ? -0.25 : 0, 0.45)
+        let spread = high - low
+        return AutoLightSuggestion(
+            exposure: exposure,
+            contrast: 1 + clamp((0.55 - spread) * 0.16, 0, 0.08),
+            highlights: clamp((high - 0.90) * 1.1, 0, 0.12),
+            shadows: clamp((0.22 - low) * 0.55, 0, 0.12),
+            whites: 0,
+            blacks: clamp((low - 0.04) * 0.20, 0, 0.08)
+        )
+    }
+
+    public func applying(to recipe: inout EditRecipe) {
+        recipe.exposure = exposure
+        recipe.contrast = contrast
+        recipe.highlights = highlights
+        recipe.shadows = shadows
+        recipe.whites = whites
+        recipe.blacks = blacks
+    }
+}
+
+extension ToneDiagnostics {
+    /// Histogram of pixels inside a top-left-origin subject mask, in display-encoded sRGB.
+    public static func subjectHistogram(_ image: CGImage, mask: SubjectMaskAdjustment) -> [Int]? {
+        guard mask.width > 0, mask.height > 0, mask.width <= Int.max / mask.height,
+              mask.mask.count == mask.width * mask.height,
+              let pixels = try? RetouchBitmap.pixels(image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return nil }
+        var histogram = [Int](repeating: 0, count: 64)
+        var count = 0
+        mask.mask.withUnsafeBytes { raw in
+            guard let bytes = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for y in 0..<pixels.height {
+                let my = min(mask.height - 1, y * mask.height / pixels.height)
+                for x in 0..<pixels.width {
+                    let mx = min(mask.width - 1, x * mask.width / pixels.width)
+                    guard bytes[my * mask.width + mx] >= 192 else { continue }
+                    let i = (y * pixels.width + x) * 4
+                    let luma = 0.2126 * Double(pixels.rgba[i]) + 0.7152 * Double(pixels.rgba[i+1]) + 0.0722 * Double(pixels.rgba[i+2])
+                    histogram[min(63, Int(luma / 256 * 64))] += 1
+                    count += 1
+                }
+            }
+        }
+        guard count >= max(64, pixels.width * pixels.height / 200), count < pixels.width * pixels.height * 9 / 10 else { return nil }
+        return histogram
+    }
+}

@@ -26,6 +26,6 @@ let package = Package(
         .target(name: "RawFlowUI", dependencies: ["Core", "Catalog", "Imaging", "Analysis", "ImportKit", "ExportKit", .product(name: "SonyAFKit", package: "SonyAFKit"), .product(name: "SonyAFVision", package: "SonyAFKit"), .product(name: "SmartCull", package: "SonyAFKit")]),
         .executableTarget(name: "RawFlowApp", dependencies: ["RawFlowUI", "Catalog"]),
         .executableTarget(name: "RawLookCLI", dependencies: ["Core", "Imaging"]),
-        .testTarget(name: "CoreTests", dependencies: ["Core", "Catalog", "ImportKit", "Imaging", "ExportKit", "Analysis"])
+        .testTarget(name: "CoreTests", dependencies: ["Core", "Catalog", "ImportKit", "Imaging", "ExportKit", "Analysis", "RawFlowUI"])
     ]
 )

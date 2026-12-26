@@ -50,6 +50,15 @@ private func needsPhotoReview(_ asset: CatalogAsset) -> Bool {
     return reasons.contains("Possibly soft") || reasons.contains("Preview unavailable")
 }
 
+private func photoCounts(_ assets: [CatalogAsset]) -> String {
+    var chosen = 0, processed = 0
+    for asset in assets {
+        if asset.exportSelected == true { chosen += 1 }
+        if asset.processed == true { processed += 1 }
+    }
+    return "\(chosen) selected for export · \(processed) processed"
+}
+
 private struct ProblemPhotoAppearance: ViewModifier {
     let flagged: Bool
     func body(content: Content) -> some View {
@@ -88,6 +97,7 @@ public struct ContentView: View {
     @State private var developAsset: CatalogAsset?
     @State private var libraryStatus = ""
     @State private var selectedAssetID: UUID?
+    @State private var librarySelection = FilmstripSelection()
     @State private var libraryFilter = "All"
     @State private var searchText = ""
     @AppStorage("RawFlow.library.thumbnailSize") private var thumbnailSize: Double = 160
@@ -105,7 +115,7 @@ public struct ContentView: View {
 
     private var visibleAssets: [CatalogAsset] {
         assets.filter { asset in
-            let matchesSearch = searchText.isEmpty || asset.filename.localizedCaseInsensitiveContains(searchText)
+            let matchesSearch = searchText.isEmpty || PhotoTags.matches(search: searchText, filename: asset.filename, tags: asset.tagList)
             let matchesFilter = libraryFilter == "All" || (libraryFilter == "Picked" && asset.flag == PickFlag.picked.rawValue) || (libraryFilter == "Rejected" && asset.flag == PickFlag.rejected.rawValue) || (libraryFilter == "Rated" && asset.rating > 0) || (libraryFilter == "For Export" && asset.exportSelected == true) || (libraryFilter == "Needs Review" && !(asset.cullReasons ?? "").isEmpty && asset.cullReviewed != true) || (libraryFilter == "Undeveloped RAW" && asset.isUndevelopedRAW) || (libraryFilter.hasSuffix("+ stars") && asset.rating >= (Int(libraryFilter.prefix(1)) ?? 0))
             return matchesSearch && matchesFilter
         }.sorted { left, right in
@@ -122,9 +132,13 @@ public struct ContentView: View {
     public init() {}
 
     public var body: some View {
+        mainContent.background { PhotoTaggingService(paused: busy).frame(width: 0, height: 0) }
+    }
+
+    private var mainContent: some View {
         Group {
         if let asset = developAsset {
-            DevelopView(initialAsset: asset, assets: visibleAssets, catalogAssets: assets) { developAsset = nil }
+            DevelopView(initialAsset: asset, assets: visibleAssets, catalogAssets: assets, onDelete: { deletePhotos($0) }, onImport: { importFromDevelop($0) }) { lastPhoto in selectedAssetID = lastPhoto; developAsset = nil }
         } else {
         NavigationSplitView {
             List {
@@ -176,136 +190,212 @@ public struct ContentView: View {
 
     private var libraryView: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Picker("Filter", selection: $libraryFilter) {
-                    ForEach(["All", "Needs Review", "Undeveloped RAW", "Picked", "Rejected", "Rated", "For Export", "3+ stars", "4+ stars", "5+ stars"], id: \.self) { Text($0) }
-                }.frame(width: 150)
-                TextField("Search filenames", text: $searchText).textFieldStyle(.roundedBorder).frame(maxWidth: 250)
-                Spacer()
-                Text("\(visibleAssets.count) photos · \(assets.filter { $0.exportSelected == true }.count) selected for export · \(assets.filter { $0.processed == true }.count) processed").foregroundStyle(.secondary)
-                Image(systemName: "square.grid.2x2")
-                Slider(value: $thumbnailSize, in: 120...260).frame(width: 120).accessibilityLabel("Thumbnail size")
-            }
-            HStack {
-                Button("Analyze photos") { analyzePhotos() }.disabled(busy)
-                Button("Review suggestions (\(assets.filter { !($0.cullReasons ?? "").isEmpty && $0.cullReviewed != true }.count))") { libraryFilter = "Needs Review" }
-                if analysisRunning { Button("Stop analysis") { cancelAnalysis = true } }
-                if libraryFilter == "Undeveloped RAW" {
-                    Button("Move visible RAWs to Trash…") { trashUndevelopedRaw(visibleAssets) }.disabled(busy || visibleAssets.isEmpty)
-                }
-                Spacer()
-            }
-            HStack {
-                Button("Select visible for export") { markVisibleForExport() }.disabled(busy || visibleAssets.isEmpty)
-                Button("Clear export selection") { clearExportSelection() }.disabled(busy || !assets.contains { $0.exportSelected == true })
-                Spacer()
-                Button("Export settings…", systemImage: "slider.horizontal.3") { showExportSettings.toggle() }
-                    .disabled(busy)
-                    .popover(isPresented: $showExportSettings) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            Text("JPEG export").font(.headline)
-                            HStack {
-                                Text("Quality")
-                                Slider(value: $exportQuality, in: 0.5...1).frame(width: 130).accessibilityLabel("JPEG quality")
-                                Text("\(Int(exportQuality * 100))%").monospacedDigit()
-                            }
-                            Picker("Long edge", selection: $exportLongEdge) {
-                                Text("Original size").tag(0)
-                                Text("4096 px").tag(4096)
-                                Text("2560 px").tag(2560)
-                                Text("2048 px").tag(2048)
-                                Text("1600 px").tag(1600)
-                            }
-                            Toggle("Keep camera and capture metadata", isOn: $keepMetadata)
-                            Text("GPS is excluded. Other metadata, including location text, may remain.").font(.caption).foregroundStyle(.secondary)
-                            Text("Matching JPEG exports are replaced after confirmation. Original files are protected.").font(.caption).foregroundStyle(.secondary)
-                        }.padding().frame(width: 330)
-                    }
-                Button("Export \(assets.filter { $0.exportSelected == true }.count) selected…") { exportSelected() }
-                    .disabled(busy || !assets.contains { $0.exportSelected == true })
-            }
-            if !exportStatus.isEmpty { HStack { if busy { ProgressView().controlSize(.small) }; Text(exportStatus).foregroundStyle(.secondary).lineLimit(2) } }
-            else if !libraryStatus.isEmpty { Text(libraryStatus).foregroundStyle(.secondary).lineLimit(1) }
+            libraryFilterBar
+            libraryReviewBar
+            libraryExportBar
+            libraryStatusLine
+            librarySelectionBar
             HStack(spacing: 0) {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: thumbnailSize), spacing: 10)], spacing: 10) {
-                        ForEach(visibleAssets) { asset in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Thumbnail(url: asset.sourceURL, source: nil, bookmark: asset.bookmark)
-                                    .modifier(ProblemPhotoAppearance(flagged: needsPhotoReview(asset)))
-                                    .contentShape(Rectangle())
-                                    .gesture(
-                                        TapGesture(count: 2).onEnded { openPreview(asset) }
-                                            .exclusively(before: TapGesture().onEnded { selectedAssetID = asset.id })
-                                    )
-                                Toggle(isOn: Binding(get: { asset.exportSelected == true }, set: { value in
-                                    asset.exportSelected = value
-                                    DebugLog.record("Library export selection: \(value ? "selected" : "unselected") \(asset.filename)")
-                                    saveLibraryChange()
-                                })) { Text(asset.filename).lineLimit(1) }
-                                .help("Select this photo for export")
-                                if asset.processed == true { Label("Processed", systemImage: "sparkles").font(.caption).foregroundStyle(.mint) }
-                                if let reasons = asset.cullReasons, !reasons.isEmpty, asset.cullReviewed != true {
-                                    Text(reasons.replacingOccurrences(of: "|", with: " · ")).font(.caption).foregroundStyle(.orange).lineLimit(2)
-                                }
-                                HStack {
-                                    Text(String(repeating: "★", count: max(0, min(5, asset.rating)))).foregroundStyle(.yellow)
-                                    Spacer()
-                                    if asset.flag == PickFlag.picked.rawValue { Image(systemName: "flag.fill").foregroundStyle(.green) }
-                                    if asset.flag == PickFlag.rejected.rawValue { Image(systemName: "xmark.circle.fill").foregroundStyle(.red) }
-                                }.frame(height: 16)
-                            }.padding(6)
-                                .background(selectedAssetID == asset.id ? Color.accentColor.opacity(0.4) : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                                .accessibilityElement(children: .combine)
-                        }
-                    }
-                }
+                libraryGrid
+                // Always takes its space: if it appeared on the first click, the grid would
+                // move and the second click would land on another photo.
+                Divider().padding(.horizontal, 12)
                 if let asset = selectedAsset {
-                    Divider().padding(.horizontal, 12)
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text(asset.filename).font(.headline).lineLimit(3)
-                        Button("Open photo") { openPreview(asset) }.keyboardShortcut("e", modifiers: [])
-                        Button("Develop") { DebugLog.record("Opened Develop: \(asset.filename)"); developAsset = asset }.keyboardShortcut("d", modifiers: [])
-                        if asset.isUndevelopedRAW {
-                            Button("Move this RAW to Trash…") { trashUndevelopedRaw([asset]) }.disabled(busy)
-                        }
-                        if let reasons = asset.cullReasons, !reasons.isEmpty, asset.cullReviewed != true {
-                            Text("Suggested for review").font(.headline)
-                            Text(reasons.replacingOccurrences(of: "|", with: " · ")).foregroundStyle(.orange)
-                            HStack {
-                                Button("Keep") { review(asset, flag: .picked) }
-                                Button("Reject") { review(asset, flag: .rejected) }
-                            }
-                            Text("Suggestions are estimates; review the photo before deciding.").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Text("Rating").font(.headline)
-                        HStack(spacing: 3) {
-                            ForEach(1...5, id: \.self) { rating in
-                                Button { setRating(rating) } label: { Image(systemName: rating <= asset.rating ? "star.fill" : "star") }
-                                    .buttonStyle(.plain).foregroundStyle(.yellow)
-                                    .keyboardShortcut(KeyEquivalent(Character(String(rating))), modifiers: [])
-                                    .accessibilityLabel("Rate \(rating) stars")
-                            }
-                            Button("Clear") { setRating(0) }.keyboardShortcut("0", modifiers: [])
-                        }
-                        Toggle("Select for export", isOn: Binding(get: { asset.exportSelected == true }, set: { asset.exportSelected = $0; DebugLog.record("Library export selection: \($0 ? "selected" : "unselected") \(asset.filename)"); saveLibraryChange() }))
-                        Text("Flag").font(.headline)
-                        HStack {
-                            Button("Pick") { setFlag(.picked) }.keyboardShortcut("p", modifiers: [])
-                            Button("Reject") { setFlag(.rejected) }.keyboardShortcut("x", modifiers: [])
-                            Button("Clear") { setFlag(.unflagged) }.keyboardShortcut("u", modifiers: [])
-                        }
-                        Text("P pick · X reject · U clear · 1–5 rate").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                    }.frame(width: 220).padding(.top, 4)
+                    librarySidePanel(asset)
+                } else {
+                    Text("Select a photo to rate, flag or develop it. Double-click to develop.")
+                        .foregroundStyle(.secondary).frame(width: 220, alignment: .topLeading).frame(maxHeight: .infinity, alignment: .top).padding(.top, 4)
                 }
             }
         }.padding().navigationTitle("Library")
     }
 
+    private var libraryFilterBar: some View {
+        HStack {
+            Picker("Filter", selection: $libraryFilter) {
+                ForEach(["All", "Needs Review", "Undeveloped RAW", "Picked", "Rejected", "Rated", "For Export", "3+ stars", "4+ stars", "5+ stars"], id: \.self) { Text($0) }
+            }.frame(width: 150)
+            TextField("Search tags and filenames", text: $searchText).textFieldStyle(.roundedBorder).frame(maxWidth: 250)
+            Spacer()
+            Text(verbatim: "\(visibleAssets.count) photos · " + photoCounts(assets)).foregroundStyle(.secondary)
+            Image(systemName: "square.grid.2x2")
+            Slider(value: $thumbnailSize, in: 120...260).frame(width: 120).accessibilityLabel("Thumbnail size")
+        }
+    }
+    private var libraryReviewBar: some View {
+        HStack {
+            Button("Analyze photos") { analyzePhotos() }.disabled(busy)
+            Button("Review suggestions (\(assets.filter { !($0.cullReasons ?? "").isEmpty && $0.cullReviewed != true }.count))") { libraryFilter = "Needs Review" }
+            if analysisRunning { Button("Stop analysis") { cancelAnalysis = true } }
+            if libraryFilter == "Undeveloped RAW" {
+                Button("Move visible RAWs to Trash…") { trashUndevelopedRaw(visibleAssets) }.disabled(busy || visibleAssets.isEmpty)
+            }
+            Spacer()
+        }
+    }
+    private var libraryExportBar: some View {
+        HStack {
+            Button("Select visible for export") { markVisibleForExport() }.disabled(busy || visibleAssets.isEmpty)
+            Button("Clear export selection") { clearExportSelection() }.disabled(busy || !assets.contains { $0.exportSelected == true })
+            Spacer()
+            Button("Export settings…", systemImage: "slider.horizontal.3") { showExportSettings.toggle() }
+                .disabled(busy)
+                .popover(isPresented: $showExportSettings) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("JPEG export").font(.headline)
+                        HStack {
+                            Text("Quality")
+                            Slider(value: $exportQuality, in: 0.5...1).frame(width: 130).accessibilityLabel("JPEG quality")
+                            Text("\(Int(exportQuality * 100))%").monospacedDigit()
+                        }
+                        Picker("Long edge", selection: $exportLongEdge) {
+                            Text("Original size").tag(0)
+                            Text("4096 px").tag(4096)
+                            Text("2560 px").tag(2560)
+                            Text("2048 px").tag(2048)
+                            Text("1600 px").tag(1600)
+                        }
+                        Toggle("Keep camera and capture metadata", isOn: $keepMetadata)
+                        Text("GPS is excluded. Other metadata, including location text, may remain.").font(.caption).foregroundStyle(.secondary)
+                        Text("Matching JPEG exports are replaced after confirmation. Original files are protected.").font(.caption).foregroundStyle(.secondary)
+                    }.padding().frame(width: 330)
+                }
+            Button("Export \(assets.filter { $0.exportSelected == true }.count) selected…") { exportSelected() }
+                .disabled(busy || !assets.contains { $0.exportSelected == true })
+        }
+    }
+    @ViewBuilder private var libraryStatusLine: some View {
+        if !exportStatus.isEmpty { HStack { if busy { ProgressView().controlSize(.small) }; Text(exportStatus).foregroundStyle(.secondary).lineLimit(2) } }
+        else if !libraryStatus.isEmpty { Text(libraryStatus).foregroundStyle(.secondary).lineLimit(1) }
+    }
+    private var libraryGrid: some View {
+        ScrollViewReader { scroller in
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: thumbnailSize), spacing: 10)], spacing: 10) {
+                ForEach(visibleAssets, id: \.id) { asset in
+                    libraryCell(asset)
+                }
+            }
+        }
+        .onAppear {
+            guard let id = selectedAssetID else { return }
+            DispatchQueue.main.async { scroller.scrollTo(id, anchor: .center) }
+        }
+        }
+    }
+    private func libraryCell(_ asset: CatalogAsset) -> some View {
+        let background: Color = selectedAssetID == asset.id ? Color.accentColor.opacity(0.4) : Color(nsColor: .controlBackgroundColor)
+        let exportBinding = Binding<Bool>(get: { asset.exportSelected == true }, set: { setExport(asset, selected: $0) })
+        return VStack(alignment: .leading, spacing: 4) {
+            libraryThumbnail(asset)
+            Toggle(isOn: exportBinding) { Text(verbatim: asset.filename).lineLimit(1) }.help("Select this photo for export")
+            PhotoStatusLines(asset: asset)
+        }
+        .padding(6)
+        .background(background, in: RoundedRectangle(cornerRadius: 6))
+        .accessibilityElement(children: .combine)
+    }
+    private func libraryThumbnail(_ asset: CatalogAsset) -> some View {
+        let isSelected: Bool = librarySelection.ids.contains(asset.id)
+        return Thumbnail(url: asset.sourceURL, source: nil, bookmark: asset.bookmark)
+            .modifier(ProblemPhotoAppearance(flagged: needsPhotoReview(asset)))
+            .modifier(FilmstripSelectable(isSelected: isSelected, onClick: { flags in clickLibrary(asset, modifiers: flags) },
+                                          onDoubleClick: { openForEditing(asset) }, menuItems: { libraryMenu(asset) }))
+    }
+    private func setExport(_ asset: CatalogAsset, selected: Bool) {
+        asset.exportSelected = selected
+        DebugLog.record("Library export selection: \(selected ? "selected" : "unselected") \(asset.filename)")
+        saveLibraryChange()
+    }
+    private func librarySidePanel(_ asset: CatalogAsset) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(asset.filename).font(.headline).lineLimit(3)
+            Button("Preview") { openPreview(asset) }.keyboardShortcut("e", modifiers: [])
+            Button("Develop") { DebugLog.record("Opened Develop: \(asset.filename)"); developAsset = asset }.keyboardShortcut("d", modifiers: [])
+            if asset.isUndevelopedRAW {
+                Button("Move this RAW to Trash…") { trashUndevelopedRaw([asset]) }.disabled(busy)
+            }
+            if let reasons = asset.cullReasons, !reasons.isEmpty, asset.cullReviewed != true {
+                Text("Suggested for review").font(.headline)
+                Text(reasons.replacingOccurrences(of: "|", with: " · ")).foregroundStyle(.orange)
+                HStack {
+                    Button("Keep") { review(asset, flag: .picked) }
+                    Button("Reject") { review(asset, flag: .rejected) }
+                }
+                Text("Suggestions are estimates; review the photo before deciding.").font(.caption).foregroundStyle(.secondary)
+            }
+            librarySideRating(asset)
+            Text("Tags").font(.headline)
+            TagEditor(asset: asset).id(asset.id)
+            Text("Flag").font(.headline)
+            HStack {
+                Button("Pick") { setFlag(.picked) }.keyboardShortcut("p", modifiers: [])
+                Button("Reject") { setFlag(.rejected) }.keyboardShortcut("x", modifiers: [])
+                Button("Clear") { setFlag(.unflagged) }.keyboardShortcut("u", modifiers: [])
+            }
+            Text("P pick · X reject · U clear · 1–5 rate").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+        }.frame(width: 220).padding(.top, 4)
+    }
+    @ViewBuilder private func librarySideRating(_ asset: CatalogAsset) -> some View {
+        Text("Rating").font(.headline)
+        HStack(spacing: 3) {
+            ForEach(1...5, id: \.self) { rating in
+                Button { setRating(rating) } label: { Image(systemName: rating <= asset.rating ? "star.fill" : "star") }
+                    .buttonStyle(.plain).foregroundStyle(.yellow)
+                    .keyboardShortcut(KeyEquivalent(Character(String(rating))), modifiers: [])
+                    .accessibilityLabel("Rate \(rating) stars")
+            }
+            Button("Clear") { setRating(0) }.keyboardShortcut("0", modifiers: [])
+        }
+        Toggle("Select for export", isOn: Binding(get: { asset.exportSelected == true }, set: { asset.exportSelected = $0; DebugLog.record("Library export selection: \($0 ? "selected" : "unselected") \(asset.filename)"); saveLibraryChange() }))
+    }
+
     private func resolvedURL(for asset: CatalogAsset) -> URL {
         var stale = false
         return asset.bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? asset.sourceURL
+    }
+
+    @ViewBuilder private var librarySelectionBar: some View {
+        let photos = visibleAssets.filter { librarySelection.ids.contains($0.id) }
+        if photos.count > 1 {
+            HStack {
+                Text("\(photos.count) photos selected").monospacedDigit()
+                Button("Delete from Disk…", role: .destructive) { confirmLibraryDeletion(photos) }.disabled(busy)
+                Button("Clear selection") { librarySelection.clear() }
+            }.font(.callout)
+        }
+    }
+    private func clickLibrary(_ asset: CatalogAsset, modifiers: NSEvent.ModifierFlags) {
+        let ids = visibleAssets.map(\.id), open = selectedAssetID ?? asset.id
+        if modifiers.contains(.shift) { librarySelection.extend(to: asset.id, open: open, selectable: ids) }
+        else if modifiers.contains(.control) || modifiers.contains(.command) { librarySelection.toggle(asset.id, open: open, selectable: ids) }
+        else { librarySelection.clear(); selectedAssetID = asset.id }
+    }
+    private func libraryMenu(_ asset: CatalogAsset) -> [ClickMenuItem] {
+        let ids = librarySelection.targets(for: asset.id)
+        let photos = visibleAssets.filter { ids.contains($0.id) }
+        return [ClickMenuItem(title: "Preview", action: { openPreview(asset) }),
+                ClickMenuItem(title: "Develop", isEnabled: !busy, action: { developAsset = asset }),
+                ClickMenuItem(title: photos.count > 1 ? "Delete \(photos.count) Photos from Disk…" : "Delete from Disk…", isEnabled: !busy, action: { confirmLibraryDeletion(photos) })]
+    }
+    @MainActor private func confirmLibraryDeletion(_ photos: [CatalogAsset]) {
+        guard !busy, PhotoDeletion.confirm(photos, catalog: assets) else { return }
+        deletePhotos(photos)
+    }
+    /// The caller has already asked for confirmation.
+    @MainActor private func deletePhotos(_ photos: [CatalogAsset]) {
+        guard !busy else { errorMessage = "Wait for the current task to finish, then delete again."; return }
+        if let id = selectedAssetID, photos.contains(where: { $0.id == id }) { selectedAssetID = nil }
+        librarySelection.clear()
+        busy = true
+        Task {
+            let result = await PhotoDeletion.perform(photos, catalog: assets, context: context)
+            busy = false
+            exportStatus = "Moved \(result.moved) file\(result.moved == 1 ? "" : "s") to Trash."
+            DebugLog.record(exportStatus)
+            if !result.errors.isEmpty { errorMessage = result.errors.joined(separator: "\n") }
+        }
     }
 
     @MainActor private func trashUndevelopedRaw(_ selection: [CatalogAsset]) {
@@ -459,16 +549,14 @@ public struct ContentView: View {
         DebugLog.record("Continued export review with \(selectedIDs.count) selected")
         let chosen = assets.filter { reviewItems.contains($0.id) && selectedIDs.contains($0.id) }
         guard !chosen.isEmpty else { return }
-        let names = chosen.map { asset in
-            let base = JPEGExporter.dateFilename(asset.captureDate ?? asset.importedAt)
-            return String(base.dropLast(4)) + "-\(asset.id.uuidString).jpg"
-        }
+        let names = chosen.map { ExportNaming.name(for: $0, in: assets) }
         let panel = NSOpenPanel()
         panel.message = replaceExisting ? "Choose a folder for exported JPEGs. Existing JPEGs may be replaced after confirmation." : "Choose a folder for exported JPEGs. Existing files will not be replaced."
         panel.prompt = "Export to This Folder"
-        panel.directoryURL = destination
+        panel.directoryURL = SaveLocation.export.folder ?? destination
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let directory = panel.url else { return }
+        SaveLocation.export.remember(directory)
         let originals: [URL] = assets.map { asset in
             var stale = false
             return asset.bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? asset.sourceURL
@@ -483,7 +571,7 @@ public struct ContentView: View {
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
         let items: [ExportItem]
-        do { items = try chosen.map { ExportItem(sourceURL: $0.sourceURL, bookmark: $0.bookmark, recipe: try $0.recipe()) } }
+        do { items = try chosen.map { ExportItem(sourceURL: $0.sourceURL, bookmark: $0.bookmark, recipe: try $0.recipe(), tags: $0.tagList) } }
         catch { exportReviewError = "Could not read saved edits: \(error.localizedDescription)"; return }
         for asset in assets where reviewItems.contains(asset.id) {
             asset.exportSelected = selectedIDs.contains(asset.id)
@@ -515,6 +603,17 @@ public struct ContentView: View {
         }
     }
 
+    private func importFromDevelop(_ lastPhoto: UUID) {
+        selectedAssetID = lastPhoto; developAsset = nil
+        // Let the Library appear before the folder chooser opens.
+        DispatchQueue.main.async { if !busy { chooseSource() } }
+    }
+    private func openForEditing(_ asset: CatalogAsset) {
+        selectedAssetID = asset.id
+        guard asset.mediaKind != MediaKind.video.rawValue, !busy else { openPreview(asset); return }
+        DebugLog.record("Opened Develop: \(asset.filename)")
+        developAsset = asset
+    }
     private func openPreview(_ asset: CatalogAsset) {
         DebugLog.record("Opened preview: \(asset.filename)")
         preview = PreviewItem(url: asset.sourceURL, scope: nil, bookmark: asset.bookmark, assetID: asset.id)
@@ -800,7 +899,7 @@ public struct ContentView: View {
     }
 }
 
-@MainActor private func recycleRawFile(_ url: URL) async throws {
+@MainActor func recycleRawFile(_ url: URL) async throws {
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
         NSWorkspace.shared.recycle([url]) { results, error in
             if let error { continuation.resume(throwing: error) }
@@ -870,6 +969,62 @@ private struct ExportReviewView: View {
         .alert("Cannot export", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }
+    }
+}
+
+/// Small views with explicit types keep the compiler's type checking fast.
+private struct RatingStars: View {
+    let rating: Int
+    var body: some View {
+        Text(verbatim: String(repeating: "★", count: max(0, min(5, rating)))).foregroundStyle(Color.yellow)
+    }
+}
+
+private struct FilmstripThumbnail: View {
+    let photo: CatalogAsset
+    let isOpen: Bool
+    var body: some View {
+        VStack(spacing: 2) {
+            badges
+            Thumbnail(url: photo.sourceURL, source: nil, bookmark: photo.bookmark)
+                .frame(width: 100)
+                .modifier(ProblemPhotoAppearance(flagged: needsPhotoReview(photo)))
+            footer
+        }
+        .padding(3)
+        .background(isOpen ? Color.accentColor.opacity(0.5) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+    }
+    private var badges: some View {
+        HStack(spacing: 3) {
+            if photo.processed == true { Image(systemName: "sparkles").foregroundStyle(Color.mint) }
+            if needsPhotoReview(photo) { Text("Review").foregroundStyle(Color.secondary) }
+            Spacer(minLength: 0)
+        }.font(.caption2).frame(height: 13)
+    }
+    private var footer: some View {
+        HStack {
+            RatingStars(rating: photo.rating)
+            Spacer()
+            if photo.exportSelected == true { Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.green) }
+        }.font(.caption)
+    }
+}
+
+private struct PhotoStatusLines: View {
+    let asset: CatalogAsset
+    private var suggestion: String? {
+        guard let reasons = asset.cullReasons, !reasons.isEmpty, asset.cullReviewed != true else { return nil }
+        return reasons.replacingOccurrences(of: "|", with: " · ")
+    }
+    var body: some View {
+        if asset.processed == true { Label("Processed", systemImage: "sparkles").font(.caption).foregroundStyle(Color.mint) }
+        if let suggestion { Text(verbatim: suggestion).font(.caption).foregroundStyle(Color.orange).lineLimit(2) }
+        HStack {
+            RatingStars(rating: asset.rating)
+            Spacer()
+            if asset.flag == PickFlag.picked.rawValue { Image(systemName: "flag.fill").foregroundStyle(Color.green) }
+            if asset.flag == PickFlag.rejected.rawValue { Image(systemName: "xmark.circle.fill").foregroundStyle(Color.red) }
+        }.frame(height: 16)
     }
 }
 
@@ -1125,6 +1280,7 @@ private struct LargePreview: View {
                             .position(x: rect.x + (0.5-adjustment.crop.x)*rotated.width*pixelScale,
                                       y: rect.y + (0.5-adjustment.crop.y)*rotated.height*pixelScale)
                             .mask(alignment: .topLeading) { Rectangle().frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y) }
+                            .allowsHitTesting(false)
                         if showFocus, !previewGeometryMismatch, let af, let location = af.info.focusPoint, let point = transform.forward(location.value) {
                             let bounds = af.info.focusFrame.flatMap { transform.forwardBounds($0.value) }
                             Rectangle().stroke(Color.orange, style: StrokeStyle(lineWidth: 2, dash: location.confidence == .low ? [5, 4] : []))
@@ -1282,6 +1438,8 @@ private func loadPreview(url: URL, scope: URL?, bookmark: Data?, maxSize: Int, e
     @Published var error: String?
     @Published var displayedID: UUID?
     @Published var displayedOriginal = false
+    /// Crop already applied to `image`.
+    @Published var displayedCrop: CropRegion?
     @Published var displayedFullResolution = false
     @Published var isRendering = false
     private var pending: Request?
@@ -1310,12 +1468,12 @@ private func loadPreview(url: URL, scope: URL?, bookmark: Data?, maxSize: Int, e
                     let actual = resolved ?? request.url
                     let access = actual.startAccessingSecurityScopedResource()
                     defer { if access { actual.stopAccessingSecurityScopedResource() } }
-                    return try PhotoRenderer.render(url: actual, recipe: request.recipe, maximumDimension: request.fullResolution ? .greatestFiniteMagnitude : 1600)
+                    return try PhotoRenderer.render(url: actual, recipe: request.recipe, maximumDimension: request.fullResolution ? 4096 : 1600)
                 }.value
                 guard !Task.isCancelled else { return }
                 if request.id == targetID && request.original == targetOriginal && request.fullResolution == targetFullResolution {
                     image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                    displayedID = request.id; displayedOriginal = request.original; displayedFullResolution = request.fullResolution; error = nil
+                    displayedID = request.id; displayedOriginal = request.original; displayedFullResolution = false; displayedCrop = request.recipe.crop; error = nil
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -1331,11 +1489,16 @@ private func loadPreview(url: URL, scope: URL?, bookmark: Data?, maxSize: Int, e
 private struct DevelopView: View {
     let assets: [CatalogAsset]
     let catalogAssets: [CatalogAsset]
-    let onDone: () -> Void
+    let onDelete: ([CatalogAsset]) -> Void
+    let onImport: (UUID) -> Void
+    /// Receives the last open photo, or nil if it was deleted.
+    let onDone: (UUID?) -> Void
     @State private var asset: CatalogAsset
-    init(initialAsset: CatalogAsset, assets: [CatalogAsset], catalogAssets: [CatalogAsset], onDone: @escaping () -> Void) {
+    init(initialAsset: CatalogAsset, assets: [CatalogAsset], catalogAssets: [CatalogAsset], onDelete: @escaping ([CatalogAsset]) -> Void, onImport: @escaping (UUID) -> Void, onDone: @escaping (UUID?) -> Void) {
         self.assets = assets
         self.catalogAssets = catalogAssets
+        self.onDelete = onDelete
+        self.onImport = onImport
         self.onDone = onDone
         self._asset = State(initialValue: initialAsset)
     }
@@ -1369,349 +1532,45 @@ private struct DevelopView: View {
     @State private var hazeCastStrength = 0.85
     @State private var hazeCastMessage = ""
     @State private var hazeCastWorking = false
+    @State private var autoLightWorking = false
+    @State private var autoLightMessage = ""
+    @State private var beforeAutoLight: EditRecipe?
     @State private var subjectMaskWorking = false
     @State private var subjectMaskMessage = ""
     @State private var subjectMaskBrushMode = false
     @State private var subjectMaskBrushIncludes = true
     @State private var subjectMaskBrushDiameter = 0.08
     @State private var eyeBrushMode = false
-    @State private var whiteBalancePickMode = false
-    @State private var whiteBalanceMessage = ""
     @State private var toneAnalysis: ToneAnalysis?
     @State private var selectedToneWarning: ToneWarningKind?
     @State private var toneAnalysisGeneration = UUID()
+    @State private var whiteBalancePickMode = false
+    @State private var whiteBalanceMessage = ""
     @State private var developViewport: ViewportState?
     @State private var developZoomTool = false
     @State private var developBackingScale = 1.0
     @State private var developSourceGeometry: PreviewSourceGeometry?
+    @State private var filmstripSelection = FilmstripSelection()
+    @State private var cropMode = false
+    /// State before cropping began, for Cancel.
+    @State private var cropStart: (recipe: EditRecipe, history: EditHistory)?
+    @State private var cropRatio = CropRatio.free
+    /// The crop last chosen by hand; straightening shrinks from it and can grow back.
+    @State private var chosenCrop: CropRegion?
+    @StateObject private var merger = MergeController()
     @AppStorage("RawFlow.export.quality") private var exportQuality: Double = 0.85
     @AppStorage("RawFlow.export.longEdge") private var exportLongEdge = 2560
     @AppStorage("RawFlow.export.keepMetadata") private var keepMetadata = true
 
     private struct RenderKey: Hashable { let assetID: UUID; let recipe: EditRecipe; let original: Bool; let initialized: Bool; let fullResolution: Bool }
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Develop: \(asset.filename)").font(.headline).lineLimit(1)
-                Spacer()
-                Text("\(assets.filter { $0.exportSelected == true }.count) selected for export · \(assets.filter { $0.processed == true }.count) processed").font(.caption).foregroundStyle(.secondary)
-                Toggle(showOriginal ? "Showing Before" : "Showing After", isOn: $showOriginal).toggleStyle(.button)
-                    .keyboardShortcut("\\", modifiers: []).help("Toggle before and after")
-                Button("Export Photo…") { exportPhoto() }.disabled(!initialized || exportingPhoto)
-                if asset.mediaKind == MediaKind.raw.rawValue {
-                    Button("Move RAW to Trash…") { trashDevelopRAW() }.disabled(exportingPhoto)
-                }
-                Button { developZoomTool.toggle() } label: { Image(systemName: "magnifyingglass") }
-                    .tint(developZoomTool ? .orange : .accentColor)
-                    .keyboardShortcut("z", modifiers: [.shift]).help("Zoom rectangle (Shift-Z)")
-                if developZoomTool { Text("Drag to zoom; Esc exits").font(.caption) }
-                Button { updateDevelopViewport { $0.fit() } } label: { Text("Fit") }
-                Button("Undo") { undoDevelop() }.keyboardShortcut("z", modifiers: .command)
-                    .disabled(pendingRetouch.isEmpty && !editHistory.canUndo).help("Undo the last edit or painted stroke")
-                Button("Redo") { redoDevelop() }.keyboardShortcut("z", modifiers: [.command, .shift])
-                    .disabled(pendingRedo.isEmpty && !editHistory.canRedo).help("Redo the last undone edit or stroke")
-                if renderer.isRendering { ProgressView().controlSize(.small); Text("Rendering edits…").font(.caption) }
-                else if developViewport?.isFit == false && !renderer.displayedFullResolution { Text("Full resolution unavailable").font(.caption) }
-                if initialized {
-                    Button("Done") { saveAndClose() }.keyboardShortcut(.defaultAction)
-                } else {
-                    Button("Back to Library") { onDone() }
-                }
-            }.padding()
-            Divider()
-            HStack(spacing: 0) {
-                ZStack {
-                    Color(nsColor: .darkGray)
-                    if let rendered = renderer.image, renderer.displayedID == asset.id, renderer.displayedOriginal == showOriginal {
-                        GeometryReader { proxy in
-                            let geometry = developSourceGeometry
-                            let swaps = (5...8).contains(geometry?.orientation ?? 1)
-                            let imagePixels = geometry.map { AFSize(width: swaps ? $0.sensorSize.height : $0.sensorSize.width, height: swaps ? $0.sensorSize.width : $0.sensorSize.height) } ?? AFSize(width: rendered.size.width, height: rendered.size.height)
-                            let size = AFSize(width: max(1, proxy.size.width), height: max(1, proxy.size.height))
-                            let current = developViewport ?? ViewportState(imageSize: imagePixels, viewSize: size, backingScale: developBackingScale)!
-                            let rect = current.imageRect
-                            ZStack(alignment: .topLeading) {
-                                Image(nsImage: rendered).resizable().interpolation(current.scale > 2 ? .none : .high)
-                                    .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
-                                if retouchMode != nil, !showOriginal {
-                                    RetouchDrawingOverlay(strokes: $pendingRetouch, brushSize: retouchBrushSize, hardness: retouchHardness, strength: retouchStrength, onStrokeAdded: { pendingRedo.removeAll() })
-                                        .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
-                                } else if subjectMaskBrushMode, recipe.subjectMask != nil, !showOriginal {
-                                    SubjectMaskDrawingOverlay(diameter: subjectMaskBrushDiameter, include: subjectMaskBrushIncludes) { points in
-                                        if let current = recipe.subjectMask { recipe.subjectMask = SubjectMaskBrush.apply(current, points: points, diameter: subjectMaskBrushDiameter, include: subjectMaskBrushIncludes) }
-                                    }.frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
-                                } else if eyeBrushMode, !showOriginal {
-                                    EyeRegionDrawingOverlay { region in recipe.eyeRegions.append(region); eyeBrushMode = false }
-                                        .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
-                                } else if let mode = maskMode, !showOriginal {
-                                    MaskDrawingOverlay(shape: mode) { points in
-                                        recipe.lightingMask = LightingMask(shape: mode, points: points)
-                                        if recipe.localExposure == 0 { recipe.localExposure = 0.65 }
-                                        maskMode = nil
-                                    }.frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
-                                } else {
-                                    ViewportInteraction(zoomTool: developZoomTool, imageRect: rect, sampleMode: whiteBalancePickMode,
-                                        onDoubleClick: { point in updateDevelopViewport { if $0.isFit { $0.zoom(to: 1, at: point) } else { $0.fit() } } },
-                                        onRectangle: { start, end in updateDevelopViewport { _ = $0.zoom(from: start, to: end) } },
-                                        onZoom: { factor, point in updateDevelopViewport { $0.zoom(to: $0.scale*factor, at: point) } },
-                                        onStepOut: { point in updateDevelopViewport { $0.zoom(to: $0.step(up: false), at: point) } },
-                                        onPan: { dx, dy in updateDevelopViewport { $0.pan(dx: dx, dy: dy) } },
-                                        onExitTool: { developZoomTool = false; whiteBalancePickMode = false }, onBackingScale: { developBackingScale = $0 },
-                                        onSample: { point in
-                                            let pan = AFPoint(x: rect.x-(size.width-rect.width)/2, y: rect.y-(size.height-rect.height)/2)
-                                            guard let transform = ImageTransform(sensorSize: imagePixels, viewSize: size, coordinateSpace: .displayOriented, zoom: current.scale/current.fitScale, pan: pan),
-                                                  let normalized = transform.inverse(point) else { return }
-                                            sampleWhiteBalance(at: normalized)
-                                        })
-                                        .frame(width: size.width, height: size.height).accessibilityLabel("Develop photo zoom and pan")
-                                }
-                            }.frame(width: size.width, height: size.height, alignment: .topLeading).clipped()
-                            .onAppear { configureDevelopViewport(image: imagePixels, view: size) }
-                            .onChange(of: proxy.size) { _, _ in configureDevelopViewport(image: imagePixels, view: size) }
-                            .onChange(of: developSourceGeometry?.sensorSize) { _, _ in configureDevelopViewport(image: imagePixels, view: size) }
-                            .onChange(of: developBackingScale) { _, _ in configureDevelopViewport(image: imagePixels, view: size) }
-                        }
-                    }
-                    else if let renderError = renderer.error { ContentUnavailableView("Cannot display photo", systemImage: "exclamationmark.triangle", description: Text(renderError)) }
-                    else { ProgressView("Rendering…") }
-                }
-                Divider()
-                ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    toneDiagnosticsSection
-                    Text("Review").font(.headline)
-                    Button { exportPhoto() } label: { Label("Export This Photo…", systemImage: "square.and.arrow.up") }
-                        .disabled(!initialized || exportingPhoto)
-                    if exportingPhoto { ProgressView("Exporting photo…") }
-                    if !photoExportMessage.isEmpty { Text(photoExportMessage).font(.caption).foregroundStyle(.secondary) }
-                    Toggle("Select for export", isOn: Binding(get: { asset.exportSelected == true }, set: { value in asset.exportSelected = value; saveMetadata() }))
-                    HStack(spacing: 5) {
-                        ForEach(1...5, id: \.self) { rating in
-                            Button { asset.rating = rating; saveMetadata() } label: { Image(systemName: rating <= asset.rating ? "star.fill" : "star") }
-                                .buttonStyle(.plain).foregroundStyle(.yellow)
-                                .keyboardShortcut(KeyEquivalent(Character(String(rating))), modifiers: [])
-                                .accessibilityLabel("Rate \(rating) stars")
-                        }
-                        Button("Clear") { asset.rating = 0; saveMetadata() }.keyboardShortcut("0", modifiers: [])
-                    }
-                    HStack {
-                        Button("Pick") { asset.flag = PickFlag.picked.rawValue; saveMetadata() }.keyboardShortcut("p", modifiers: [])
-                        Button("Reject") { asset.flag = PickFlag.rejected.rawValue; saveMetadata() }.keyboardShortcut("x", modifiers: [])
-                    }
-                    Divider()
-                    Text("Process").font(.headline)
-                    HStack {
-                        Button { autoBeautify() } label: { Label("Process", systemImage: "wand.and.stars") }.disabled(beautifying || !initialized)
-                        if beautifying { ProgressView().controlSize(.small) }
-                    }
-                    if !beautifyMessage.isEmpty { Text(beautifyMessage).font(.caption).foregroundStyle(.secondary) }
-                    if beforeBeautify != nil { Button("Undo Process") { if let previous = beforeBeautify { recipe = previous; asset.processed = processedBeforeBeautify; beforeBeautify = nil; beautifyMessage = "Processing undone." } } }
-                    if !recipe.faceRegions.isEmpty {
-                        control("Face smoothing", value: $recipe.faceSmoothing, range: 0...0.6, defaultValue: 0)
-                        control("Face brightness", value: $recipe.faceBrightness, range: 0...0.8, defaultValue: 0)
-                        if !recipe.eyeRegions.isEmpty { control("Eye clarity", value: $recipe.eyeClarity, range: 0...1, defaultValue: 0) }
-                        Text("Softens detected face areas, including some facial details; check at full size.").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Divider()
-                    Text("Heal and remove").font(.headline)
-                    HStack {
-                        Button("Undo") { undoDevelop() }.disabled(pendingRetouch.isEmpty && !editHistory.canUndo)
-                        Button("Redo") { redoDevelop() }.disabled(pendingRedo.isEmpty && !editHistory.canRedo)
-                    }
-                    HStack {
-                        Button("Heal brush") { selectRetouchMode(.heal) }.tint(retouchMode == .heal ? .orange : .accentColor)
-                        Button("Remove object") { selectRetouchMode(.remove) }.tint(retouchMode == .remove ? .orange : .accentColor)
-                    }
-                    if retouchMode != nil {
-                        Text("Paint the area in red, then apply. The source photo is never changed.").font(.caption).foregroundStyle(.secondary)
-                        retouchBrushSizeControl
-                        retouchSlider("Edge hardness", value: $retouchHardness, range: 0...1)
-                        retouchSlider("Strength", value: $retouchStrength, range: 0...1)
-                        Picker("Sample", selection: $retouchDonorID) {
-                            Text("Automatic nearby texture").tag(Optional<UUID>.none)
-                            ForEach(assets.filter { $0.id != asset.id && $0.mediaKind != MediaKind.video.rawValue }) { photo in
-                                Text(photo.filename).tag(Optional(photo.id))
-                            }
-                        }
-                        if retouchDonorID != nil {
-                            Text("Use a matching frame. Adjust the source position if the background is misaligned.").font(.caption).foregroundStyle(.secondary)
-                            retouchSlider("Source horizontal shift", value: $retouchOffsetX, range: -0.2...0.2)
-                            retouchSlider("Source vertical shift", value: $retouchOffsetY, range: -0.2...0.2)
-                        } else {
-                            Text("Automatic texture matching uses nearby pixels; large or complex objects may need another frame.").font(.caption).foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Button(retouchMode == .heal ? "Apply heal" : "Remove painted area") { applyRetouch() }.disabled(pendingRetouch.isEmpty)
-                            Button("Clear mask") { pendingRedo.append(contentsOf: pendingRetouch.reversed()); pendingRetouch.removeAll() }.disabled(pendingRetouch.isEmpty)
-                            Button("Close brush") { retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll() }
-                        }
-                    }
-                    if !recipe.retouchStrokes.isEmpty {
-                        Button("Remove all retouch edits") { recipe.retouchStrokes = [] }
-                    }
-                    Divider()
-                    Text("Starting looks").font(.headline)
-                    HStack {
-                        Button("Portrait") { applyLook("Portrait") }
-                        Button("Landscape") { applyLook("Landscape") }
-                        Button("B&W") { applyLook("B&W") }
-                    }
-                    HStack {
-                        Button("iPhone") { applyLook("iPhone") }
-                        Button("Pixel") { applyLook("Pixel") }
-                        Button("Sony") { applyLook("Sony") }
-                    }
-                    Text("Creative interpretations, not official camera profiles.").font(.caption).foregroundStyle(.secondary)
-                    Text("Applying a look replaces current adjustments.").font(.caption).foregroundStyle(.secondary)
-                    Divider()
-                    Text("Basic").font(.title2)
-                    control("Exposure", value: $recipe.exposure, range: -2...2, defaultValue: 0)
-                    control("Contrast", value: $recipe.contrast, range: 0.7...1.3, defaultValue: 1)
-                    control("Highlights", value: Binding(get: { -recipe.highlights }, set: { recipe.highlights = -$0 }), range: -0.75...0.75, defaultValue: 0)
-                    control("Shadows", value: $recipe.shadows, range: -0.75...0.75, defaultValue: 0)
-                    Button("Fix Haze & Cast") { fixHazeCast() }.disabled(hazeCastWorking)
-                    if hazeCastSuggestion != nil {
-                        HStack {
-                            Text("Strength").font(.caption)
-                            Slider(value: $hazeCastStrength, in: 0...1).onChange(of: hazeCastStrength) { _, _ in applyHazeCastStrength() }
-                            Text("\(Int(hazeCastStrength * 100))%").font(.caption.monospacedDigit())
-                        }
-                        HStack {
-                            Button("Undo") { undoDevelop(); hazeCastSuggestion = nil; hazeCastBaseRecipe = nil }
-                            Toggle("Before", isOn: $showOriginal).toggleStyle(.button)
-                        }
-                    }
-                    if !hazeCastMessage.isEmpty { Text(hazeCastMessage).font(.caption).foregroundStyle(.secondary) }
-                    control("Whites", value: $recipe.whites, range: -1...1, defaultValue: 0)
-                    control("Blacks", value: $recipe.blacks, range: -1...1, defaultValue: 0)
-                    control("Midtones", value: $recipe.midtones, range: -1...1, defaultValue: 0)
-                    control("Dehaze", value: $recipe.dehaze, range: -1...1, defaultValue: 0)
-                    control("Red black point", value: $recipe.blackPointRed, range: -0.08...0.08, defaultValue: 0)
-                    control("Green black point", value: $recipe.blackPointGreen, range: -0.08...0.08, defaultValue: 0)
-                    control("Blue black point", value: $recipe.blackPointBlue, range: -0.08...0.08, defaultValue: 0)
-                    control("Warmth", value: $recipe.temperature, range: -1200...1200, defaultValue: 0)
-                    control("Tint", value: $recipe.tint, range: -60...60, defaultValue: 0)
-                    control("Vibrance", value: $recipe.vibrance, range: -0.6...0.6, defaultValue: 0)
-                    control("Saturation", value: $recipe.saturation, range: 0...1.5, defaultValue: 1)
-                    Button("White-balance eyedropper") { whiteBalancePickMode.toggle(); showOriginal = false }
-                        .help("Click a neutral area; RawFlow samples at least 5×5 source pixels")
-                    if whiteBalancePickMode { Text("Click snow or another neutral area. Esc cancels.").font(.caption).foregroundStyle(.orange) }
-                    if !whiteBalanceMessage.isEmpty { Text(whiteBalanceMessage).font(.caption).foregroundStyle(.secondary) }
-                    control("Red white balance", value: $recipe.whiteBalanceRed, range: 0.75...1.25, defaultValue: 1)
-                    control("Green white balance", value: $recipe.whiteBalanceGreen, range: 0.75...1.25, defaultValue: 1)
-                    control("Blue white balance", value: $recipe.whiteBalanceBlue, range: 0.75...1.25, defaultValue: 1)
-                    ForEach(0..<8, id: \.self) { index in
-                        control(["Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Purple", "Magenta"][index] + " saturation", value: Binding(get: { recipe.hueSaturation[index] }, set: { value in
-                            var values = recipe.hueSaturation; values[index] = value; recipe.hueSaturation = values
-                        }), range: -1...1, defaultValue: 0)
-                    }
-                    if recipe.toneCurve.isEmpty {
-                        Button("Add tone curve point") { recipe.toneCurve = [ToneCurvePoint(input: 0.5, output: 0.5)] }
-                    } else {
-                        control("Curve input", value: Binding(get: { recipe.toneCurve[0].input }, set: { recipe.toneCurve[0].input = $0 }), range: 0.05...0.95, defaultValue: 0.5)
-                        control("Curve output", value: Binding(get: { recipe.toneCurve[0].output }, set: { recipe.toneCurve[0].output = $0 }), range: 0...1, defaultValue: 0.5)
-                        Button("Reset tone curve") { recipe.toneCurve = [] }
-                    }
-                    Divider()
-                    Text("Subject and eyes").font(.headline)
-                    Button("Detect Subject Mask") { detectSubjectMask() }.disabled(subjectMaskWorking)
-                    if subjectMaskWorking { ProgressView("Finding subject…").controlSize(.small) }
-                    if !subjectMaskMessage.isEmpty { Text(subjectMaskMessage).font(.caption).foregroundStyle(.secondary) }
-                    if recipe.subjectMask != nil {
-                        Toggle("Background instead of subject", isOn: Binding(get: { recipe.subjectMask?.inverted ?? false }, set: { value in
-                            guard var mask = recipe.subjectMask else { return }; mask.inverted = value; recipe.subjectMask = mask
-                        }))
-                        maskAdjustmentControl("Mask feather", keyPath: \.feather, range: 0...0.08, defaultValue: 0.015)
-                        maskAdjustmentControl("Subject exposure", keyPath: \.exposure, range: -2...2, defaultValue: 0)
-                        maskAdjustmentControl("Subject shadows", keyPath: \.shadows, range: -1...1, defaultValue: 0)
-                        maskAdjustmentControl("Subject contrast", keyPath: \.contrast, range: 0.5...1.5, defaultValue: 1)
-                        maskAdjustmentControl("Subject saturation", keyPath: \.saturation, range: 0...1.5, defaultValue: 1)
-                        maskAdjustmentControl("Subject texture", keyPath: \.texture, range: 0...1, defaultValue: 0)
-                        maskAdjustmentControl("Subject clarity", keyPath: \.clarity, range: 0...1, defaultValue: 0)
-                        HStack {
-                            Button("Paint mask") { subjectMaskBrushMode = true; subjectMaskBrushIncludes = true; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
-                            Button("Erase mask") { subjectMaskBrushMode = true; subjectMaskBrushIncludes = false; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
-                        }
-                        control("Mask brush size", value: $subjectMaskBrushDiameter, range: 0.01...0.3, defaultValue: 0.08)
-                        if subjectMaskBrushMode { Button("Done correcting mask") { subjectMaskBrushMode = false } }
-                        Button("Remove subject mask") { recipe.subjectMask = nil; subjectMaskBrushMode = false }
-                    }
-                    if recipe.eyeRegions.isEmpty { Button("Paint eye area") { eyeBrushMode = true; subjectMaskBrushMode = false; retouchMode = nil; maskMode = nil } }
-                    else {
-                        control("Eye Light", value: $recipe.eyeLight, range: 0...0.25, defaultValue: 0)
-                        control("Eye clarity", value: $recipe.eyeClarity, range: 0...1, defaultValue: 0)
-                        Button("Clear eye regions") { recipe.eyeRegions = []; recipe.eyeLight = 0; recipe.eyeClarity = 0 }
-                    }
-                    if eyeBrushMode { Text("Drag around each eye; Eye Light starts off.").font(.caption).foregroundStyle(.secondary); Button("Cancel eye brush") { eyeBrushMode = false } }
-                    Divider()
-                    Text("Local lighting").font(.headline)
-                    control("Corners", value: $recipe.cornerExposure, range: -1...1, defaultValue: 0)
-                    Text("Negative darkens the edges; positive lightens them.").font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Button("Oval") { retouchMode = nil; pendingRetouch.removeAll(); maskMode = .oval; showOriginal = false }
-                        Button("Rectangle") { retouchMode = nil; pendingRetouch.removeAll(); maskMode = .rectangle; showOriginal = false }
-                        Button("Brush") { retouchMode = nil; pendingRetouch.removeAll(); maskMode = .brush; showOriginal = false }
-                    }
-                    if maskMode != nil {
-                        Text("Drag on the photo to draw the area.").font(.caption).foregroundStyle(.orange)
-                        Button("Cancel drawing") { maskMode = nil }
-                    }
-                    if recipe.lightingMask != nil {
-                        control("Area light", value: $recipe.localExposure, range: -1.5...1.5, defaultValue: 0)
-                        control("Feather", value: $recipe.maskFeather, range: 0...1, defaultValue: 0.25)
-                        Button("Remove area") { recipe.lightingMask = nil; recipe.localExposure = 0; maskMode = nil }
-                    }
-                    Text("One editable area per photo; drawing a new area replaces it.").font(.caption).foregroundStyle(.secondary)
-                    Divider()
-                    Text("Detail & optics").font(.headline)
-                    control("Noise reduction", value: $recipe.noiseReduction, range: 0...1, defaultValue: 0)
-                    Text("Reduces grain and color noise; higher values can soften fine detail.").font(.caption).foregroundStyle(.secondary)
-                    control("Color fringe reduction", value: $recipe.fringeReduction, range: 0...1, defaultValue: 0)
-                    Text("Experimental: reduces purple and green color around edges; check colorful details.").font(.caption).foregroundStyle(.secondary)
-                    control("Sharpening", value: $recipe.sharpening, range: 0...1, defaultValue: 0)
-                    Toggle("Lens correction when supported", isOn: $recipe.lensCorrection)
-                    Text("Lens correction uses Apple’s RAW decoder when supported by the image. Looks are creative presets, not camera profiles.").font(.caption).foregroundStyle(.secondary)
-                    Button { recipe = EditRecipe(); asset.processed = false; beforeBeautify = nil } label: { Label("Reset adjustments", systemImage: "arrow.counterclockwise").labelStyle(.iconOnly) }
-                        .help("Reset all adjustments").accessibilityLabel("Reset all adjustments")
-                    Text("Changes are saved as a recipe. The original stays untouched.").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                }.padding().frame(width: 270)
-                }.frame(width: 285)
-            }
-            Divider()
-            HStack {
-                Button { move(-1) } label: { Image(systemName: "chevron.left") }.keyboardShortcut(.leftArrow, modifiers: []).help("Previous photo")
-                ScrollView(.horizontal) {
-                    LazyHStack(spacing: 6) {
-                        ForEach(assets) { photo in
-                            Button { select(photo) } label: {
-                                VStack(spacing: 2) {
-                                    HStack(spacing: 3) {
-                                        if photo.processed == true { Image(systemName: "sparkles").foregroundStyle(.mint) }
-                                        if needsPhotoReview(photo) { Text("Review").foregroundStyle(.secondary) }
-                                        Spacer(minLength: 0)
-                                    }.font(.caption2).frame(height: 13)
-                                    Thumbnail(url: photo.sourceURL, source: nil, bookmark: photo.bookmark).frame(width: 100)
-                                        .modifier(ProblemPhotoAppearance(flagged: needsPhotoReview(photo)))
-                                    HStack {
-                                        Text(String(repeating: "★", count: max(0, min(5, photo.rating)))).foregroundStyle(.yellow)
-                                        Spacer()
-                                        if photo.exportSelected == true { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
-                                    }.font(.caption)
-                                }.padding(3).background(asset.id == photo.id ? Color.accentColor.opacity(0.5) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
-                            }.buttonStyle(.plain).accessibilityLabel("Open \(photo.filename)")
-                        }
-                    }
-                }
-                Button { move(1) } label: { Image(systemName: "chevron.right") }.keyboardShortcut(.rightArrow, modifiers: []).help("Next photo")
-            }.padding(8).frame(height: 155)
-        }
+        developLayout
         .frame(minWidth: 850, minHeight: 650)
         .onAppear {
             do {
                 let saved = try asset.recipe()
                 suppressHistoryFor = saved == recipe ? nil : saved
-                recipe = saved; initialized = true
+                recipe = saved; chosenCrop = saved.crop; initialized = true
             } catch { saveError = "Could not read this photo’s saved settings: \(error.localizedDescription)" }
         }
         .onChange(of: recipe) { oldValue, newValue in
@@ -1722,7 +1581,7 @@ private struct DevelopView: View {
             guard initialized, sliderHistoryStart == nil, oldValue != newValue else { return }
             editHistory.record(previous: oldValue)
         }
-        .onChange(of: RenderKey(assetID: asset.id, recipe: recipe, original: showOriginal, initialized: initialized, fullResolution: developViewport?.isFit == false), initial: true) { _, key in
+        .onChange(of: RenderKey(assetID: asset.id, recipe: displayRecipe, original: showOriginal, initialized: initialized, fullResolution: developViewport?.isFit == false), initial: true) { _, key in
             guard key.initialized else { return }
             renderer.request(id: key.assetID, url: asset.sourceURL, bookmark: asset.bookmark, recipe: key.original ? EditRecipe() : key.recipe, original: key.original, fullResolution: key.fullResolution)
         }
@@ -1733,7 +1592,8 @@ private struct DevelopView: View {
             guard !Task.isCancelled else { return }
             developSourceGeometry = geometry
         }
-        .onDisappear { renderer.stop() }
+        .background { toolKeys }
+        .onDisappear { renderer.stop(); merger.cancel() }
         .onChange(of: renderer.error) { _, value in if let value { DebugLog.lastError = "Render: " + value } }
         .onChange(of: renderer.isRendering) { _, rendering in if !rendering { updateToneDiagnostics() } }
         .onChange(of: saveError) { _, value in if let value { DebugLog.lastError = "Develop: " + value } }
@@ -1742,18 +1602,719 @@ private struct DevelopView: View {
         } message: { Text(saveError ?? "") }
     }
 
+    private var developLayout: some View {
+        VStack(spacing: 0) {
+            // Clipping hides a zoomed photo but not its click area, so keep the bar in front.
+            developToolbar.background(Color(nsColor: .windowBackgroundColor)).zIndex(1)
+            Divider().zIndex(1)
+            HStack(spacing: 0) {
+                developCanvas
+                Divider()
+                developSidebar
+            }
+            Divider()
+            mergeBar
+            filmstrip
+        }
+    }
+    private var developToolbar: some View {
+        HStack {
+            Button { leave() } label: { Label("Library", systemImage: "chevron.left") }
+                .help("Save and return to Library").disabled(merger.isMerging)
+            Button("Import…", systemImage: "square.and.arrow.down") { leaveToImport() }
+                .help("Save and import another folder").disabled(merger.isMerging || exportingPhoto)
+            Text("Develop: \(asset.filename)").font(.headline).lineLimit(1)
+            Spacer()
+            Text(verbatim: photoCounts(assets)).font(.caption).foregroundStyle(.secondary)
+            Toggle(showOriginal ? "Showing Before" : "Showing After", isOn: $showOriginal).toggleStyle(.button)
+                .keyboardShortcut("\\", modifiers: []).help("Toggle before and after")
+            Button("Export Photo…") { exportPhoto() }.disabled(!initialized || exportingPhoto)
+            if asset.mediaKind == MediaKind.raw.rawValue {
+                Button("Move RAW to Trash…") { trashDevelopRAW() }.disabled(exportingPhoto || merger.isMerging)
+            }
+            developToolbarTools
+        }.padding()
+        // Deferred so the Library's own handlers, which run for the same event, still see Develop open.
+        .onReceive(NotificationCenter.default.publisher(for: RawFlowMenuAction.library)) { _ in DispatchQueue.main.async { if !merger.isMerging { leave() } } }
+        .onReceive(NotificationCenter.default.publisher(for: RawFlowMenuAction.importFolder)) { _ in DispatchQueue.main.async { leaveToImport() } }
+    }
+    @ViewBuilder private var developToolbarTools: some View {
+        Button { developZoomTool.toggle() } label: { Image(systemName: "magnifyingglass") }
+            .tint(developZoomTool ? .orange : .accentColor)
+            .keyboardShortcut("z", modifiers: [.shift]).help("Zoom rectangle (Shift-Z)")
+        if developZoomTool { Text("Drag to zoom; Esc exits").font(.caption) }
+        Button { updateDevelopViewport { $0.fit() } } label: { Text("Fit") }
+        Button("Revert All", systemImage: "arrow.counterclockwise") { revertAllAdjustments() }
+            .disabled(!initialized || beautifying || autoLightWorking || hazeCastWorking || subjectMaskWorking || (recipe == EditRecipe() && pendingRetouch.isEmpty))
+            .help("Revert all photo adjustments; Undo restores the previous recipe")
+        Button("Undo") { undoDevelop() }.keyboardShortcut("z", modifiers: .command)
+            .disabled(pendingRetouch.isEmpty && !editHistory.canUndo).help("Undo the last edit or painted stroke")
+        Button("Redo") { redoDevelop() }.keyboardShortcut("z", modifiers: [.command, .shift])
+            .disabled(pendingRedo.isEmpty && !editHistory.canRedo).help("Redo the last undone edit or stroke")
+        if renderer.isRendering { ProgressView().controlSize(.small); Text("Rendering edits…").font(.caption) }
+        else if developViewport?.isFit == false && !renderer.displayedFullResolution { Text("Zoom preview").font(.caption) }
+        Button("Done") { leave() }.help("Save and return to Library").disabled(merger.isMerging)
+    }
+    private var developCanvas: some View {
+        ZStack {
+            Color(nsColor: .darkGray)
+            if let rendered = renderer.image, renderer.displayedID == asset.id, renderer.displayedOriginal == showOriginal {
+                GeometryReader { proxy in
+                    canvasContent(rendered, viewSize: proxy.size)
+                }
+            }
+            else if let renderError = renderer.error { ContentUnavailableView("Cannot display photo", systemImage: "exclamationmark.triangle", description: Text(renderError)) }
+            else { ProgressView("Rendering…") }
+        }
+    }
+    private func canvasContent(_ rendered: NSImage, viewSize: CGSize) -> some View {
+        var imagePixels = AFSize(width: Double(rendered.size.width), height: Double(rendered.size.height))
+        if let whole = photoPixels {
+            let kept: CropRegion = renderer.displayedCrop ?? .full
+            imagePixels = AFSize(width: whole.width * kept.width, height: whole.height * kept.height)
+        }
+        return canvasLayers(rendered, viewSize: viewSize, imagePixels: imagePixels)
+    }
+    private func canvasLayers(_ rendered: NSImage, viewSize: CGSize, imagePixels: AFSize) -> some View {
+        let showsWhole: Bool = renderer.displayedCrop == nil && !showOriginal
+        let size = AFSize(width: max(1, Double(viewSize.width)), height: max(1, Double(viewSize.height)))
+        let angle: Double = cropMode && showsWhole ? recipe.straighten : 0
+        let current: ViewportState = developViewport ?? ViewportState(imageSize: imagePixels, viewSize: size, backingScale: developBackingScale)!
+        let rect = current.imageRect
+        return ZStack(alignment: .topLeading) {
+            Canvas { context, _ in
+                let center = CGPoint(x: rect.x + rect.width / 2, y: rect.y + rect.height / 2)
+                context.translateBy(x: center.x, y: center.y)
+                context.rotate(by: .degrees(angle))
+                context.draw(Image(nsImage: rendered).interpolation(current.scale > 2 ? .none : .high), in: CGRect(x: -rect.width / 2, y: -rect.height / 2, width: rect.width, height: rect.height))
+            }
+            .frame(width: size.width, height: size.height)
+            .allowsHitTesting(false)
+            canvasTool(rect: rect, size: size, imagePixels: imagePixels, showsWhole: showsWhole, viewport: current)
+        }.frame(width: size.width, height: size.height, alignment: .topLeading).clipped().contentShape(Rectangle())
+        .onAppear { configureDevelopViewport(image: imagePixels, view: size) }
+        .onChange(of: viewSize) { _, _ in configureDevelopViewport(image: imagePixels, view: size) }
+        .onChange(of: imagePixels) { _, _ in configureDevelopViewport(image: imagePixels, view: size) }
+        .onChange(of: developBackingScale) { _, _ in configureDevelopViewport(image: imagePixels, view: size) }
+    }
+    @ViewBuilder private func canvasTool(rect: AFRect, size: AFSize, imagePixels: AFSize, showsWhole: Bool, viewport: ViewportState) -> some View {
+        if cropMode, showsWhole {
+            cropOverlay(pixels: imagePixels)
+                .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+        } else if retouchMode != nil, showsWhole {
+            RetouchDrawingOverlay(strokes: $pendingRetouch, brushSize: retouchBrushSize, hardness: retouchHardness, strength: retouchStrength, onStrokeAdded: { pendingRedo.removeAll() })
+                .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+        } else if subjectMaskBrushMode, recipe.subjectMask != nil, showsWhole {
+            SubjectMaskDrawingOverlay(diameter: subjectMaskBrushDiameter, include: subjectMaskBrushIncludes) { points in
+                if let current = recipe.subjectMask { recipe.subjectMask = SubjectMaskBrush.apply(current, points: points, diameter: subjectMaskBrushDiameter, include: subjectMaskBrushIncludes) }
+            }.frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+        } else if eyeBrushMode, showsWhole {
+            EyeRegionDrawingOverlay { region in recipe.eyeRegions.append(region) }
+                .frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+        } else if let mode = maskMode, showsWhole {
+            MaskDrawingOverlay(shape: mode) { points in
+                recipe.lightingMask = LightingMask(shape: mode, points: points)
+                if mode != .linearGradient && recipe.localExposure == 0 { recipe.localExposure = 0.65 }
+                if mode == .linearGradient && recipe.localColor == nil { recipe.localColor = LocalColorAdjustment() }
+                if mode != .linearGradient { recipe.localColor = nil }
+                maskMode = nil
+            }.frame(width: rect.width, height: rect.height).offset(x: rect.x, y: rect.y)
+        } else {
+            ViewportInteraction(zoomTool: developZoomTool, imageRect: rect,
+                sampleMode: whiteBalancePickMode,
+                onDoubleClick: { point in updateDevelopViewport { if $0.isFit { $0.zoom(to: 1, at: point) } else { $0.fit() } } },
+                onRectangle: { start, end in updateDevelopViewport { _ = $0.zoom(from: start, to: end) } },
+                onZoom: { factor, point in updateDevelopViewport { $0.zoom(to: $0.scale*factor, at: point) } },
+                onStepOut: { point in updateDevelopViewport { $0.zoom(to: $0.step(up: false), at: point) } },
+                onPan: { dx, dy in updateDevelopViewport { $0.pan(dx: dx, dy: dy) } },
+                onExitTool: { developZoomTool = false; whiteBalancePickMode = false }, onBackingScale: { developBackingScale = $0 },
+                onSample: { point in
+                    let pan = AFPoint(x: rect.x - (size.width-rect.width)/2, y: rect.y - (size.height-rect.height)/2)
+                    guard let transform = ImageTransform(sensorSize: imagePixels, viewSize: size, coordinateSpace: .displayOriented, zoom: viewport.scale/viewport.fitScale, pan: pan),
+                          let normalized = transform.inverse(point) else { return }
+                    sampleWhiteBalance(at: normalized)
+                })
+                .frame(width: size.width, height: size.height).accessibilityLabel("Develop photo zoom and pan")
+        }
+    }
+    private var developSidebar: some View {
+        ScrollView {
+        VStack(alignment: .leading, spacing: 12) {
+            developRating
+            autoSection
+            toneDiagnosticsSection
+            Divider()
+            exportSection
+            tagSection
+            presetSection
+            cropSection
+            lightSection
+            colorSection
+            localSection
+            healingSection
+            detailSection
+            Text("Changes are saved as a recipe. The original stays untouched.").font(.caption).foregroundStyle(.secondary)
+        }.padding().frame(width: 270)
+        }.frame(width: 285)
+    }
+    @ViewBuilder private var developRating: some View {
+        HStack(spacing: 5) {
+            ForEach(1...5, id: \.self) { rating in
+                Button { asset.rating = rating; saveMetadata() } label: { Image(systemName: rating <= asset.rating ? "star.fill" : "star") }
+                    .buttonStyle(.plain).foregroundStyle(.yellow)
+                    .keyboardShortcut(KeyEquivalent(Character(String(rating))), modifiers: [])
+                    .accessibilityLabel("Rate \(rating) stars")
+            }
+            Button("Clear") { asset.rating = 0; saveMetadata() }.keyboardShortcut("0", modifiers: [])
+        }
+        HStack {
+            Button("Pick") { asset.flag = PickFlag.picked.rawValue; saveMetadata() }.keyboardShortcut("p", modifiers: [])
+            Button("Reject") { asset.flag = PickFlag.rejected.rawValue; saveMetadata() }.keyboardShortcut("x", modifiers: [])
+        }
+    }
+    @ViewBuilder private var toneDiagnosticsSection: some View {
+        if let toneAnalysis {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Tone diagnostics").font(.headline)
+                ToneHistogramView(analysis: toneAnalysis, blacks: $recipe.blacks, whites: $recipe.whites,
+                    onBegin: { sliderHistoryStart = recipe }, onEnd: {
+                        if let start = sliderHistoryStart {
+                            sliderHistoryStart = nil
+                            if start != recipe { editHistory.record(previous: start); suppressHistoryFor = recipe }
+                        }
+                        showOriginal = false
+                    })
+                HStack {
+                    Text("Blacks \(LightScale.blacksControl(stored: recipe.blacks), format: .number.precision(.fractionLength(2)))")
+                    Spacer()
+                    Text("Whites \(recipe.whites, format: .number.precision(.fractionLength(2)))")
+                }.font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                Text("Drag left to darken, right to brighten. For clipped whites, drag the right line left.").font(.caption2).foregroundStyle(.secondary)
+                if !eyeBrushMode {
+                    Button("Select eyes to brighten") { beginEyeSelection() }
+                } else {
+                    Text("Draw around each eye, then select Done.").font(.caption2).foregroundStyle(.orange)
+                    Button("Done selecting eyes") { eyeBrushMode = false }
+                }
+                if !recipe.eyeRegions.isEmpty {
+                    control("Eye light", value: $recipe.eyeLight, range: 0...2, defaultValue: 0)
+                    Button("Clear eye selections") { recipe.eyeRegions = []; recipe.eyeLight = 0; recipe.eyeClarity = 0 }
+                }
+                if toneAnalysis.warnings.isEmpty { Text("No tone warnings").font(.caption).foregroundStyle(.secondary) }
+                ForEach(toneAnalysis.warnings, id: \.self) { warning in
+                    Button(warning.title) { selectedToneWarning = selectedToneWarning == warning ? nil : warning }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+                if let selectedToneWarning { toneWarningControl(selectedToneWarning) }
+                Text("These are correction hints; they never affect culling.").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+    @ViewBuilder private func toneWarningControl(_ warning: ToneWarningKind) -> some View {
+        switch warning {
+        case .liftedBlacks:
+            control("Blacks", value: Binding(get: { LightScale.blacksControl(stored: recipe.blacks) }, set: { recipe.blacks = LightScale.storedBlacks(control: $0) }), range: -1...1, defaultValue: 0)
+        case .highlightCast:
+            control("Blue white balance", value: $recipe.whiteBalanceBlue, range: 0.75...1.25, defaultValue: 1)
+            control("Warmth", value: $recipe.temperature, range: -1200...1200, defaultValue: 0)
+        case .shadowCast:
+            control("Blue black point", value: $recipe.blackPointBlue, range: -0.08...0.08, defaultValue: 0)
+        case .lowContrast:
+            control("Contrast", value: Binding(get: { LightScale.percent(contrast: recipe.contrast) }, set: { recipe.contrast = LightScale.contrast(percent: $0) }), range: -100...100, defaultValue: 0, digits: 0)
+        case .clippedHighlights:
+            control("Highlight recovery", value: Binding(get: { recipe.highlights }, set: { recipe.highlights = $0 }), range: 0...1, defaultValue: 0)
+        }
+    }
+
+    private func updateToneDiagnostics() {
+        guard let image = renderer.image, renderer.displayedID == asset.id, renderer.displayedOriginal == showOriginal else { return }
+        var rect = NSRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
+        let requestID = asset.id, generation = UUID()
+        toneAnalysisGeneration = generation
+        Task {
+            let analysis = await Task.detached(priority: .utility) { ToneDiagnostics.analyze(cgImage) }.value
+            guard asset.id == requestID, toneAnalysisGeneration == generation else { return }
+            toneAnalysis = analysis
+        }
+    }
+    private var filmstrip: some View {
+        HStack {
+            Button { move(-1) } label: { Image(systemName: "chevron.left") }.keyboardShortcut(.leftArrow, modifiers: []).help("Previous photo")
+            ScrollViewReader { scroller in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 6) {
+                    ForEach(assets, id: \.id) { photo in
+                        filmstripCell(photo)
+                    }
+                }
+            }
+            .onAppear { DispatchQueue.main.async { scroller.scrollTo(asset.id, anchor: .center); NSApp.keyWindow?.makeFirstResponder(nil) } }
+            .onChange(of: asset.id) { _, id in withAnimation { scroller.scrollTo(id) } }
+            }
+            Button { move(1) } label: { Image(systemName: "chevron.right") }.keyboardShortcut(.rightArrow, modifiers: []).help("Next photo")
+        }.padding(8).frame(height: 155)
+    }
+    private func filmstripCell(_ photo: CatalogAsset) -> some View {
+        let isOpen: Bool = asset.id == photo.id
+        let isSelected: Bool = filmstripSelection.ids.contains(photo.id)
+        return Button { select(photo) } label: { FilmstripThumbnail(photo: photo, isOpen: isOpen) }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: "Open " + photo.filename))
+            .modifier(FilmstripSelectable(isSelected: isSelected, onClick: { flags in clickFilmstrip(photo, modifiers: flags) }, menuItems: { filmstripMenu(photo) }))
+    }
+
+    private var selectableIDs: [UUID] { assets.filter { $0.mediaKind != MediaKind.video.rawValue }.map(\.id) }
+    private var mergePhotos: [CatalogAsset] { assets.filter { filmstripSelection.ids.contains($0.id) } }
+
+    @ViewBuilder private var mergeBar: some View {
+        if mergePhotos.count > 1 || merger.isMerging || !merger.message.isEmpty { mergeControls; Divider() }
+    }
+    private var mergeControls: some View {
+        HStack(spacing: 10) {
+            if merger.isMerging {
+                ProgressView().controlSize(.small)
+                Text(merger.status).foregroundStyle(.secondary)
+                Button("Cancel") { merger.cancel() }
+            } else {
+                if mergePhotos.count > 1 {
+                    Text("\(mergePhotos.count) photos selected").monospacedDigit()
+                    ForEach(MergeMode.allCases, id: \.self) { mode in
+                        Button("Merge \(mode.rawValue)") { mergeSelected(mode) }.help(mode.summary)
+                            .disabled(!initialized || exportingPhoto || mergePhotos.count > PhotoMerger.maximumPhotos)
+                    }
+                    if mergePhotos.count > PhotoMerger.maximumPhotos { Text("Select up to \(PhotoMerger.maximumPhotos)").foregroundStyle(.orange) }
+                    Button("Delete from Disk…", role: .destructive) { deleteFromDisk(mergePhotos) }.disabled(exportingPhoto)
+                    Button("Clear selection") { filmstripSelection.clear() }
+                }
+                Text(merger.message).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+        }.font(.callout).padding(.horizontal).padding(.vertical, 6)
+    }
+
+    private func clickFilmstrip(_ photo: CatalogAsset, modifiers: NSEvent.ModifierFlags) {
+        if modifiers.contains(.shift) { filmstripSelection.extend(to: photo.id, open: asset.id, selectable: selectableIDs) }
+        else if modifiers.contains(.control) || modifiers.contains(.command) { filmstripSelection.toggle(photo.id, open: asset.id, selectable: selectableIDs) }
+        else { filmstripSelection.clear(); select(photo) }
+    }
+
+    @MainActor private func mergeSelected(_ mode: MergeMode) {
+        let photos = mergePhotos
+        guard photos.count > 1, let first = photos.first else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.tiff]
+        panel.nameFieldStringValue = first.sourceURL.deletingPathExtension().lastPathComponent + "-\(mode.rawValue).tiff"
+        let parent = first.sourceURL.deletingLastPathComponent()
+        panel.directoryURL = SaveLocation.merge.folder ?? (parent.lastPathComponent.caseInsensitiveCompare("RAW") == .orderedSame ? parent.deletingLastPathComponent() : parent)
+        panel.message = "Merge \(photos.count) photos into a new 16-bit TIFF. The originals are not changed."
+        panel.prompt = "Merge"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        SaveLocation.merge.remember(destination.deletingLastPathComponent())
+        DebugLog.record("Merge \(mode.rawValue): \(photos.count) photos")
+        let sources = photos.map { MergeSource(url: $0.sourceURL, bookmark: $0.bookmark) }
+        let dates = photos.map(\.captureDate)
+        let originals = catalogAssets.map(\.sourceURL)
+        let context = self.context
+        merger.start(sources, mode: mode, write: { photo in
+            let reference = sources[photo.referenceIndex]
+            try MergedPhotoWriter.write(photo.image, to: destination, reference: reference.url, referenceBookmark: reference.bookmark,
+                                        description: "RawFlow \(mode.rawValue) merge of \(photo.mergedCount) photos", protectedOriginals: originals)
+        }, save: { photo in
+            let merged: CatalogAsset
+            do {
+                let bookmark = try destination.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+                merged = try CatalogAsset(sourceURL: destination, mediaKind: .tiff, bookmark: bookmark, captureDate: dates[photo.referenceIndex])
+                context.insert(merged)
+                try context.save()
+            } catch { context.rollback(); throw error }
+            merger.message = "Merged \(photo.mergedCount) photos into \(destination.lastPathComponent)."
+                + (photo.skipped.isEmpty ? "" : " Skipped, could not align: \(photo.skipped.joined(separator: ", ")).")
+            DebugLog.record(merger.message)
+            // Do not discard brush strokes painted while the merge was running.
+            if !Task.isCancelled, pendingRetouch.isEmpty { filmstripSelection.clear(); select(merged) }
+        }, failed: { saveError = "Could not merge photos: \($0)" })
+    }
+
+    private var exportSection: some View {
+        DevelopSection("Export", icon: "square.and.arrow.up", id: "export") {
+            Button { exportPhoto() } label: { Label("Export This Photo…", systemImage: "square.and.arrow.up") }
+                .disabled(!initialized || exportingPhoto)
+            if exportingPhoto { ProgressView("Exporting photo…") }
+            if !photoExportMessage.isEmpty { Text(photoExportMessage).font(.caption).foregroundStyle(.secondary) }
+            Toggle("Select for export", isOn: Binding(get: { asset.exportSelected == true }, set: { value in asset.exportSelected = value; saveMetadata() }))
+        }
+    }
+    private var tagSection: some View {
+        DevelopSection("Tags", icon: "tag", id: "tags", initiallyExpanded: true) { TagEditor(asset: asset).id(asset.id) }
+    }
+    private var autoSection: some View {
+        DevelopSection("Auto", icon: "wand.and.stars", id: "auto", initiallyExpanded: true) {
+            HStack {
+                Button { autoLight() } label: { Label("AI Auto", systemImage: "wand.and.stars") }
+                    .disabled(autoLightWorking || !initialized)
+                if let previous = beforeAutoLight {
+                    Button { restoreAuto(previous) } label: { Image(systemName: "arrow.uturn.backward") }
+                        .help("Undo AI Auto").accessibilityLabel("Undo AI Auto")
+                }
+                if autoLightWorking { ProgressView().controlSize(.small) }
+            }
+            if !autoLightMessage.isEmpty { Text(autoLightMessage).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+    private var presetSection: some View {
+        DevelopSection("Presets", icon: "camera.filters", id: "presets") {
+            HStack {
+                Button("Portrait") { applyLook("Portrait") }
+                Button("Landscape") { applyLook("Landscape") }
+                Button("B&W") { applyLook("B&W") }
+            }
+            HStack {
+                Button("iPhone") { applyLook("iPhone") }
+                Button("Pixel") { applyLook("Pixel") }
+                Button("Sony") { applyLook("Sony") }
+                Button("Snow Portrait") { applyLook("Snow Portrait") }
+            }
+            Text("Creative interpretations, not official camera profiles.").font(.caption).foregroundStyle(.secondary)
+            Text("Applying a look replaces current adjustments.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+    private var cropSection: some View {
+        DevelopSection("Crop & level", icon: "crop.rotate", id: "crop", initiallyExpanded: true) {
+            HStack {
+                if cropMode {
+                    Button("Apply") { endCrop() }.tint(.orange).help("Apply the crop (Return)")
+                    Button("Cancel") { cancelCrop() }.help("Restore the previous crop (Escape)")
+                } else { Button("Crop") { beginCrop() } }
+                if recipe.crop != nil || recipe.straighten != 0 { Button("Reset crop") { resetCrop() } }
+            }
+            Picker("Ratio", selection: $cropRatio) {
+                ForEach(CropRatio.allCases) { Text($0.rawValue).tag($0) }
+            }.onChange(of: cropRatio) { _, _ in applyCropRatio() }
+            control("Straighten", value: Binding(get: { recipe.straighten }, set: { straighten(to: $0) }), range: -15...15, defaultValue: 0)
+            if cropMode { Text("Drag the corners or edges to resize, or drag inside to move. Return applies, Escape cancels.").font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+    private var lightSection: some View {
+        DevelopSection("Light", icon: "sun.max", id: "light", initiallyExpanded: true) {
+            lightControl("Exposure", get: { LightScale.percent(exposure: recipe.exposure) }, set: { recipe.exposure = LightScale.exposure(percent: $0) })
+            lightControl("Contrast", get: { LightScale.percent(contrast: recipe.contrast) }, set: { recipe.contrast = LightScale.contrast(percent: $0) })
+            lightControl("Highlights", get: { -recipe.highlights * 100 }, set: { recipe.highlights = -$0 / 100 })
+            lightControl("Shadows", get: { recipe.shadows * 100 }, set: { recipe.shadows = $0 / 100 })
+            DevelopSection("Advanced", icon: "slider.horizontal.3", id: "advanced-light") {
+                control("Whites", value: $recipe.whites, range: -1...1, defaultValue: 0)
+                control("Blacks", value: Binding(get: { LightScale.blacksControl(stored: recipe.blacks) }, set: { recipe.blacks = LightScale.storedBlacks(control: $0) }), range: -1...1, defaultValue: 0)
+                HStack {
+                    Button("Fix Haze & Cast") { fixHazeCast() }.disabled(hazeCastWorking)
+                    if hazeCastSuggestion != nil {
+                        Button { undoDevelop(); hazeCastSuggestion = nil; hazeCastBaseRecipe = nil } label: { Image(systemName: "arrow.uturn.backward") }
+                            .help("Undo Fix Haze & Cast").accessibilityLabel("Undo Fix Haze & Cast")
+                    }
+                }
+                if hazeCastSuggestion != nil {
+                    HStack {
+                        Text("Strength").font(.caption)
+                        Slider(value: $hazeCastStrength, in: 0...1).onChange(of: hazeCastStrength) { _, _ in applyHazeCastStrength() }
+                        Text("\(Int(hazeCastStrength * 100))%").font(.caption.monospacedDigit())
+                    }
+                    Toggle("Before", isOn: $showOriginal).toggleStyle(.button)
+                }
+                if !hazeCastMessage.isEmpty { Text(hazeCastMessage).font(.caption).foregroundStyle(.secondary) }
+                control("Midtones", value: $recipe.midtones, range: -1...1, defaultValue: 0)
+                control("Dehaze", value: $recipe.dehaze, range: -1...1, defaultValue: 0)
+                Text("Per-channel black offsets are in linear light.").font(.caption).foregroundStyle(.secondary)
+                control("Red black point", value: $recipe.blackPointRed, range: -0.08...0.08, defaultValue: 0)
+                control("Green black point", value: $recipe.blackPointGreen, range: -0.08...0.08, defaultValue: 0)
+                control("Blue black point", value: $recipe.blackPointBlue, range: -0.08...0.08, defaultValue: 0)
+                control("Red white balance", value: $recipe.whiteBalanceRed, range: 0.75...1.25, defaultValue: 1)
+                control("Green white balance", value: $recipe.whiteBalanceGreen, range: 0.75...1.25, defaultValue: 1)
+                control("Blue white balance", value: $recipe.whiteBalanceBlue, range: 0.75...1.25, defaultValue: 1)
+                if recipe.toneCurve.isEmpty { Button("Add curve point") { recipe.toneCurve = [ToneCurvePoint(input: 0.5, output: 0.5)] } }
+                else {
+                    control("Curve point input", value: Binding(get: { recipe.toneCurve[0].input }, set: { recipe.toneCurve[0].input = $0 }), range: 0.05...0.95, defaultValue: 0.5)
+                    control("Curve point output", value: Binding(get: { recipe.toneCurve[0].output }, set: { recipe.toneCurve[0].output = $0 }), range: 0...1, defaultValue: 0.5)
+                    Button("Reset tone curve") { recipe.toneCurve = [] }
+                }
+            }
+        }
+    }
+    private var colorSection: some View {
+        DevelopSection("Color", icon: "paintpalette", id: "color", initiallyExpanded: true) {
+            control("Warmth", value: $recipe.temperature, range: -1200...1200, defaultValue: 0)
+            control("Tint", value: $recipe.tint, range: -60...60, defaultValue: 0)
+            control("Saturation", value: $recipe.saturation, range: 0...1.5, defaultValue: 1)
+            DevelopSection("Advanced", icon: "slider.horizontal.3", id: "advanced-color") {
+                control("Vibrance", value: $recipe.vibrance, range: -0.6...0.6, defaultValue: 0)
+                Button("White-balance eyedropper") { whiteBalancePickMode.toggle(); showOriginal = false; hazeCastMessage = "" }
+                    .help("Click a neutral area; RawFlow samples at least 5×5 source pixels")
+                if whiteBalancePickMode { Text("Click snow or another neutral area. Esc cancels.").font(.caption).foregroundStyle(.orange) }
+                if !whiteBalanceMessage.isEmpty { Text(whiteBalanceMessage).font(.caption).foregroundStyle(.secondary) }
+                ForEach(Array(["Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Purple", "Magenta"].enumerated()), id: \.offset) { index, name in
+                    control("\(name) saturation", value: Binding(get: { recipe.hueSaturation[index] }, set: { value in
+                        var values = Array((recipe.hueSaturation + Array(repeating: 0, count: 8)).prefix(8)); values[index] = value; recipe.hueSaturation = values
+                    }), range: -1...1, defaultValue: 0)
+                }
+            }
+        }
+    }
+    private var localSection: some View {
+        DevelopSection("Local lighting", icon: "circle.lefthalf.filled", id: "local") {
+            Button("Detect Subject Mask") { detectSubjectMask() }.disabled(subjectMaskWorking)
+            if subjectMaskWorking { ProgressView("Finding subject…").controlSize(.small) }
+            if !subjectMaskMessage.isEmpty { Text(subjectMaskMessage).font(.caption).foregroundStyle(.secondary) }
+            if recipe.subjectMask != nil {
+                Toggle("Background instead of subject", isOn: Binding(get: { recipe.subjectMask?.inverted ?? false }, set: { value in
+                    guard var mask = recipe.subjectMask else { return }; mask.inverted = value; recipe.subjectMask = mask
+                }))
+                maskAdjustmentControl("Mask feather", keyPath: \.feather, range: 0...0.08, defaultValue: 0.015)
+                maskAdjustmentControl("Subject exposure", keyPath: \.exposure, range: -2...2, defaultValue: 0)
+                maskAdjustmentControl("Subject shadows", keyPath: \.shadows, range: -1...1, defaultValue: 0)
+                maskAdjustmentControl("Subject contrast", keyPath: \.contrast, range: 0.5...1.5, defaultValue: 1)
+                maskAdjustmentControl("Subject saturation", keyPath: \.saturation, range: 0...1.5, defaultValue: 1)
+                maskAdjustmentControl("Subject texture", keyPath: \.texture, range: 0...1, defaultValue: 0)
+                maskAdjustmentControl("Subject clarity", keyPath: \.clarity, range: 0...1, defaultValue: 0)
+                HStack {
+                    Button("Paint mask") { subjectMaskBrushMode = true; subjectMaskBrushIncludes = true; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
+                    Button("Erase mask") { subjectMaskBrushMode = true; subjectMaskBrushIncludes = false; maskMode = nil; retouchMode = nil; eyeBrushMode = false }
+                }
+                control("Mask brush size", value: $subjectMaskBrushDiameter, range: 0.01...0.3, defaultValue: 0.08)
+                if subjectMaskBrushMode { Button("Done correcting mask") { subjectMaskBrushMode = false } }
+                Button("Remove subject mask") { recipe.subjectMask = nil; subjectMaskBrushMode = false }
+            }
+            if !eyeBrushMode { Button(recipe.eyeRegions.isEmpty ? "Select eyes to brighten" : "Add eye area") { beginEyeSelection() } }
+            else { Button("Done selecting eyes") { eyeBrushMode = false } }
+            if !recipe.eyeRegions.isEmpty {
+                control("Eye Light", value: $recipe.eyeLight, range: 0...2, defaultValue: 0)
+                control("Eye clarity", value: $recipe.eyeClarity, range: 0...1, defaultValue: 0)
+                Button("Clear eye regions") { recipe.eyeRegions = []; recipe.eyeLight = 0; recipe.eyeClarity = 0 }
+            }
+            if eyeBrushMode { Text("Draw around each eye, then select Done and raise Eye Light.").font(.caption).foregroundStyle(.secondary) }
+            control("Corners", value: $recipe.cornerExposure, range: -1...1, defaultValue: 0)
+            Text("Negative darkens the edges; positive lightens them.").font(.caption).foregroundStyle(.secondary)
+            Button("Linear gradient") { cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .linearGradient; showOriginal = false }
+            HStack {
+                Button("Oval") { cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .oval; showOriginal = false }
+                Button("Rectangle") { cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .rectangle; showOriginal = false }
+                Button("Brush") { cropMode = false; retouchMode = nil; pendingRetouch.removeAll(); maskMode = .brush; showOriginal = false }
+            }
+            if maskMode != nil {
+                Text("Drag on the photo to draw the area. Escape cancels.").font(.caption).foregroundStyle(.orange)
+                Button("Cancel drawing") { maskMode = nil }
+            }
+            if recipe.lightingMask != nil {
+                control("Area light", value: $recipe.localExposure, range: -1.5...1.5, defaultValue: 0)
+                if recipe.lightingMask?.shape == .linearGradient {
+                    localColorControl("Contrast", keyPath: \.contrast, range: 0.5...1.5, defaultValue: 1)
+                    control("Highlights", value: Binding(get: { -(recipe.localColor?.highlights ?? 0) }, set: { value in var local = recipe.localColor ?? LocalColorAdjustment(); local.highlights = -value; recipe.localColor = local }), range: -1...1, defaultValue: 0)
+                    localColorControl("Shadows", keyPath: \.shadows, range: -1...1, defaultValue: 0)
+                    localColorControl("Temperature", keyPath: \.temperature, range: -1200...1200, defaultValue: 0)
+                    localColorControl("Tint", keyPath: \.tint, range: -60...60, defaultValue: 0)
+                    localColorControl("Saturation", keyPath: \.saturation, range: 0...1.5, defaultValue: 1)
+                    Button("Redraw gradient") { maskMode = .linearGradient; showOriginal = false }
+                } else { control("Feather", value: $recipe.maskFeather, range: 0...1, defaultValue: 0.25) }
+                Button("Remove area") { recipe.lightingMask = nil; recipe.localExposure = 0; recipe.localColor = nil; maskMode = nil }
+            }
+            Text("One editable area per photo; drawing a new area replaces it.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+    private var healingSection: some View {
+        DevelopSection("Healing", icon: "bandage", id: "healing") {
+            HStack {
+                Button("Undo") { undoDevelop() }.disabled(pendingRetouch.isEmpty && !editHistory.canUndo)
+                Button("Redo") { redoDevelop() }.disabled(pendingRedo.isEmpty && !editHistory.canRedo)
+            }
+            HStack {
+                Button("Heal brush") { selectRetouchMode(.heal) }.tint(retouchMode == .heal ? .orange : .accentColor)
+                Button("Remove object") { selectRetouchMode(.remove) }.tint(retouchMode == .remove ? .orange : .accentColor)
+            }
+            if retouchMode != nil {
+                Text("Paint the area in red. Return applies, Escape cancels. The source photo is never changed.").font(.caption).foregroundStyle(.secondary)
+                retouchBrushSizeControl
+                retouchSlider("Edge hardness", value: $retouchHardness, range: 0...1)
+                retouchSlider("Strength", value: $retouchStrength, range: 0...1)
+                Picker("Sample", selection: $retouchDonorID) {
+                    Text("Automatic nearby texture").tag(Optional<UUID>.none)
+                    ForEach(assets.filter { $0.id != asset.id && $0.mediaKind != MediaKind.video.rawValue }) { photo in
+                        Text(photo.filename).tag(Optional(photo.id))
+                    }
+                }
+                if retouchDonorID != nil {
+                    Text("Use a matching frame. Adjust the source position if the background is misaligned.").font(.caption).foregroundStyle(.secondary)
+                    retouchSlider("Source horizontal shift", value: $retouchOffsetX, range: -0.2...0.2)
+                    retouchSlider("Source vertical shift", value: $retouchOffsetY, range: -0.2...0.2)
+                } else {
+                    Text("Automatic texture matching uses nearby pixels; large or complex objects may need another frame.").font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button(retouchMode == .heal ? "Apply heal" : "Remove painted area") { applyRetouch() }.disabled(pendingRetouch.isEmpty)
+                    Button("Clear mask") { pendingRedo.append(contentsOf: pendingRetouch.reversed()); pendingRetouch.removeAll() }.disabled(pendingRetouch.isEmpty)
+                    Button("Close brush") { retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll() }
+                }
+            }
+            if !recipe.retouchStrokes.isEmpty {
+                Button("Remove all retouch edits") { recipe.retouchStrokes = [] }
+            }
+        }
+    }
+    private var detailSection: some View {
+        DevelopSection("Detail & optics", icon: "triangle", id: "detail") {
+            control("Noise reduction", value: $recipe.noiseReduction, range: 0...1, defaultValue: 0)
+            Text("Reduces grain and color noise; higher values can soften fine detail.").font(.caption).foregroundStyle(.secondary)
+            control("Sharpening", value: $recipe.sharpening, range: 0...1, defaultValue: 0)
+            DevelopSection("Advanced", icon: "slider.horizontal.3", id: "advanced-detail") {
+                control("Color fringe reduction", value: $recipe.fringeReduction, range: 0...1, defaultValue: 0)
+                Text("Experimental: reduces purple and green color around edges; check colorful details.").font(.caption).foregroundStyle(.secondary)
+                Toggle("Lens correction when supported", isOn: $recipe.lensCorrection)
+                Text("Lens correction uses Apple’s RAW decoder when supported by the image.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Crop, mask and brush positions refer to the whole photo, so those tools show all of it.
+    private var displayRecipe: EditRecipe {
+        guard cropMode || retouchMode != nil || maskMode != nil || eyeBrushMode else { return recipe }
+        var whole = recipe
+        whole.crop = nil; whole.straighten = 0
+        return whole
+    }
+    private var photoPixels: AFSize? {
+        guard let geometry = developSourceGeometry else { return nil }
+        let swaps = (5...8).contains(geometry.orientation)
+        return AFSize(width: swaps ? geometry.sensorSize.height : geometry.sensorSize.width, height: swaps ? geometry.sensorSize.width : geometry.sensorSize.height)
+    }
+    private func cropOverlay(pixels: AFSize) -> some View {
+        CropOverlay(crop: recipe.crop ?? .full, degrees: recipe.straighten, imageWidth: pixels.width, imageHeight: pixels.height,
+                    ratio: cropRatio.value(width: pixels.width, height: pixels.height),
+                    onBegin: { sliderHistoryStart = recipe }, onChange: { recipe.crop = $0; chosenCrop = $0 }, onEnd: { finishCropDrag() })
+    }
+    private func beginCrop() {
+        guard initialized else { return }
+        retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll(); maskMode = nil; eyeBrushMode = false
+        showOriginal = false; developZoomTool = false; cropMode = true
+        cropStart = (recipe, editHistory)
+        updateDevelopViewport { $0.fit() }
+    }
+    private func endCrop() { cropMode = false; cropStart = nil; updateDevelopViewport { $0.fit() } }
+    /// Restores only the crop, so other adjustments made meanwhile are kept.
+    private func cancelCrop() {
+        if let start = cropStart {
+            var restored = recipe
+            restored.crop = start.recipe.crop; restored.straighten = start.recipe.straighten
+            sliderHistoryStart = nil
+            if restored == start.recipe {
+                editHistory = start.history
+                suppressHistoryFor = restored == recipe ? nil : restored
+            }
+            recipe = restored; chosenCrop = restored.crop; cropRatio = .free
+        }
+        endCrop()
+    }
+
+    /// Return and Escape act on the tool in use and never leave Develop.
+    private var toolKeys: some View {
+        Group {
+            Button("Confirm") { confirmTool() }.keyboardShortcut(.return, modifiers: [])
+            // The keypad's Enter key sends a different character.
+            Button("Confirm") { confirmTool() }.keyboardShortcut(KeyEquivalent("\u{3}"), modifiers: [])
+            Button("Cancel") { cancelTool() }.keyboardShortcut(.escape, modifiers: [])
+        }.opacity(0).frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
+    }
+    private func confirmTool() {
+        if cropMode { endCrop() }
+        else if retouchMode != nil { if pendingRetouch.isEmpty { retouchMode = nil } else { applyRetouch() } }
+        else if maskMode != nil { maskMode = nil }
+        else if developZoomTool { developZoomTool = false }
+    }
+    private func cancelTool() {
+        if cropMode { cancelCrop() }
+        else if retouchMode != nil { retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll() }
+        else if maskMode != nil { maskMode = nil }
+        else if developZoomTool { developZoomTool = false }
+        else if merger.isMerging { merger.cancel() }
+        else if !filmstripSelection.ids.isEmpty { filmstripSelection.clear() }
+    }
+    private func resetCrop() { recipe.crop = nil; recipe.straighten = 0; chosenCrop = nil; cropRatio = .free }
+    private func setCrop(_ region: CropRegion, degrees: Double) {
+        guard let pixels = photoPixels else { return }
+        var next = recipe
+        next.straighten = degrees
+        let fitted = CropMath.fitted(region, degrees: degrees, width: pixels.width, height: pixels.height)
+        next.crop = fitted.isFull ? nil : fitted
+        recipe = next
+    }
+    private func straighten(to degrees: Double) {
+        guard photoPixels != nil else { return }
+        if !cropMode { beginCrop() }
+        setCrop(chosenCrop ?? .full, degrees: degrees)
+    }
+    private func applyCropRatio() {
+        guard let pixels = photoPixels, let ratio = cropRatio.value(width: pixels.width, height: pixels.height) else { return }
+        if !cropMode { beginCrop() }
+        let region = CropMath.withRatio(ratio, in: .full, width: pixels.width, height: pixels.height)
+        chosenCrop = region
+        setCrop(region, degrees: recipe.straighten)
+    }
+    private func finishCropDrag() {
+        guard let start = sliderHistoryStart else { return }
+        sliderHistoryStart = nil
+        if start != recipe { editHistory.record(previous: start); suppressHistoryFor = recipe }
+    }
+
+    private func filmstripMenu(_ photo: CatalogAsset) -> [ClickMenuItem] {
+        let ids = filmstripSelection.targets(for: photo.id)
+        let photos = assets.filter { ids.contains($0.id) }
+        let ready = initialized && !merger.isMerging && !exportingPhoto
+        var items = [ClickMenuItem(title: "Open", action: { select(photo) })]
+        if photos.count > 1, photos.count <= PhotoMerger.maximumPhotos {
+            items += MergeMode.allCases.map { mode in ClickMenuItem(title: "Merge \(mode.rawValue)…", isEnabled: ready, action: { mergeSelected(mode) }) }
+        }
+        items.append(ClickMenuItem(title: photos.count > 1 ? "Delete \(photos.count) Photos from Disk…" : "Delete from Disk…", isEnabled: ready, action: { deleteFromDisk(photos) }))
+        return items
+    }
+    @MainActor private func deleteFromDisk(_ photos: [CatalogAsset]) {
+        guard !merger.isMerging, !exportingPhoto, PhotoDeletion.confirm(photos, catalog: catalogAssets) else { return }
+        let ids = Set(photos.map(\.id))
+        filmstripSelection.clear()
+        if ids.contains(asset.id) {
+            // Leave the open photo before its catalog entry disappears.
+            let index = assets.firstIndex { $0.id == asset.id } ?? 0
+            let candidate = assets.dropFirst(index).first { !ids.contains($0.id) } ?? assets.prefix(index).last { !ids.contains($0.id) }
+            guard let next = candidate else { onDelete(photos); onDone(nil); return }
+            select(next)
+            guard asset.id == next.id else { return }
+        }
+        onDelete(photos)
+    }
+
+    private func revertAllAdjustments() {
+        let original = EditRecipe()
+        if recipe != original {
+            editHistory.record(previous: recipe)
+            suppressHistoryFor = original
+            recipe = original
+        }
+        chosenCrop = nil; cropMode = false; cropStart = nil; cropRatio = .free
+        sliderHistoryStart = nil; maskMode = nil; retouchMode = nil
+        subjectMaskBrushMode = false; eyeBrushMode = false; whiteBalancePickMode = false
+        pendingRetouch.removeAll(); pendingRedo.removeAll()
+        beforeBeautify = nil; beforeAutoLight = nil
+        beautifyMessage = ""; autoLightMessage = ""
+        hazeCastSuggestion = nil; hazeCastBaseRecipe = nil; hazeCastMessage = ""
+        showOriginal = false
+    }
+
     private func undoDevelop() {
         if let stroke = pendingRetouch.popLast() { pendingRedo.append(stroke); return }
         guard let previous = editHistory.undo(current: recipe) else { return }
-        suppressHistoryFor = previous; recipe = previous
+        suppressHistoryFor = previous; recipe = previous; chosenCrop = previous.crop
     }
     private func redoDevelop() {
         if let stroke = pendingRedo.popLast() { pendingRetouch.append(stroke); return }
         guard let next = editHistory.redo(current: recipe) else { return }
-        suppressHistoryFor = next; recipe = next
+        suppressHistoryFor = next; recipe = next; chosenCrop = next.crop
     }
     private func selectRetouchMode(_ mode: RetouchMode) {
-        maskMode = nil; showOriginal = false; retouchMode = mode
+        cropMode = false; maskMode = nil; showOriginal = false; retouchMode = mode
         retouchBrushSize = mode == .heal ? 0.006 : 0.08
     }
     private var retouchBrushSizeControl: some View {
@@ -1809,6 +2370,7 @@ private struct DevelopView: View {
     @MainActor private func autoBeautify() {
         DebugLog.record("Auto correction: \(asset.filename)")
         let assetID = asset.id
+        let startingRecipe = recipe
         let url = asset.sourceURL, bookmark = asset.bookmark
         beautifying = true
         beautifyMessage = "Analyzing on this Mac…"
@@ -1829,6 +2391,7 @@ private struct DevelopView: View {
                     return (HazeCastAnalyzer.estimate(neutral), false)
                 }.value
                 guard asset.id == assetID else { return }
+                guard recipe == startingRecipe else { beautifyMessage = "Edits changed during analysis. Try Process again."; return }
                 let suggestion = analysis.suggestion
                 guard let suggestion, !suggestion.skipped, suggestion.confidence >= 0.62 else {
                     beautifyMessage = analysis.decoderUnavailable
@@ -1848,12 +2411,12 @@ private struct DevelopView: View {
                 processedBeforeBeautify = asset.processed == true
                 asset.processed = true
                 var updated = recipe
-                updated.blackPointRed = suggestion.blackOffsetsLinear.0
-                updated.blackPointGreen = suggestion.blackOffsetsLinear.1
-                updated.blackPointBlue = suggestion.blackOffsetsLinear.2
-                updated.whiteBalanceRed = suggestion.whiteBalanceGains.0
-                updated.whiteBalanceGreen = suggestion.whiteBalanceGains.1
-                updated.whiteBalanceBlue = suggestion.whiteBalanceGains.2
+                updated.blackPointRed = suggestion.blackOffsetsLinear.0 * 0.4
+                updated.blackPointGreen = suggestion.blackOffsetsLinear.1 * 0.4
+                updated.blackPointBlue = suggestion.blackOffsetsLinear.2 * 0.4
+                updated.whiteBalanceRed = 1 + (suggestion.whiteBalanceGains.0 - 1) * 0.4
+                updated.whiteBalanceGreen = 1 + (suggestion.whiteBalanceGains.1 - 1) * 0.4
+                updated.whiteBalanceBlue = 1 + (suggestion.whiteBalanceGains.2 - 1) * 0.4
                 showOriginal = false
                 recipe = updated
                 beautifyMessage = suggestion.reason
@@ -1890,7 +2453,7 @@ private struct DevelopView: View {
             do {
                 try await recycleRawFile(url)
                 context.delete(asset)
-                do { try context.save(); onDone() }
+                do { try context.save(); onDone(nil) }
                 catch { context.rollback(); saveError = "The RAW moved to Trash but the catalog could not be updated. Restore it in Finder’s Trash: \(error.localizedDescription)" }
             } catch { saveError = "Could not move the RAW to Trash: \(error.localizedDescription)" }
         }
@@ -1899,13 +2462,14 @@ private struct DevelopView: View {
     @MainActor private func exportPhoto() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.jpeg]
-        panel.nameFieldStringValue = asset.sourceURL.deletingPathExtension().lastPathComponent + ".jpg"
+        panel.nameFieldStringValue = ExportNaming.name(for: asset, in: catalogAssets)
         let parent = asset.sourceURL.deletingLastPathComponent()
-        panel.directoryURL = parent.lastPathComponent.caseInsensitiveCompare("RAW") == .orderedSame ? parent.deletingLastPathComponent() : parent
+        panel.directoryURL = SaveLocation.export.folder ?? (parent.lastPathComponent.caseInsensitiveCompare("RAW") == .orderedSame ? parent.deletingLastPathComponent() : parent)
         panel.message = "Export a full-resolution JPEG. Choose where to save it."
         panel.prompt = "Export"
         guard panel.runModal() == .OK, let destination = panel.url else { return }
-        let item = ExportItem(sourceURL: asset.sourceURL, bookmark: asset.bookmark, recipe: recipe)
+        SaveLocation.export.remember(destination.deletingLastPathComponent())
+        let item = ExportItem(sourceURL: asset.sourceURL, bookmark: asset.bookmark, recipe: recipe, tags: asset.tagList)
         let originals = catalogAssets.map(\.sourceURL)
         let quality = exportQuality, preserveMetadata = keepMetadata
         exportingPhoto = true
@@ -1921,11 +2485,76 @@ private struct DevelopView: View {
         }
     }
 
+    private func applyLook(_ look: String) {
+        var next = EditRecipe()
+        switch look {
+        case "Portrait": next.contrast = 1.05; next.shadows = 0.15; next.temperature = 250; next.vibrance = 0.12; next.sharpening = 0.15
+        case "Landscape": next.contrast = 1.12; next.highlights = 0.15; next.shadows = 0.12; next.vibrance = 0.25; next.sharpening = 0.3
+        case "B&W": next.saturation = 0; next.contrast = 1.15; next.sharpening = 0.2
+        case "iPhone": next.contrast = 1.06; next.shadows = 0.18; next.vibrance = 0.16; next.temperature = 120
+        case "Pixel": next.contrast = 1.12; next.highlights = 0.16; next.shadows = 0.2; next.vibrance = 0.1
+        case "Sony": next.contrast = 1.05; next.vibrance = 0.1; next.saturation = 1.04; next.temperature = 80
+        case "Snow Portrait": next.contrast = 1.06; next.highlights = 0.22; next.hueSaturation[5] = -0.12; next.hueSaturation[6] = -0.10
+        default: break
+        }
+        next.crop = recipe.crop; next.straighten = recipe.straighten
+        recipe = next
+    }
+
+    private func restoreAuto(_ previous: EditRecipe) {
+        var restored = recipe
+        restored.exposure = previous.exposure; restored.contrast = previous.contrast
+        restored.highlights = previous.highlights; restored.shadows = previous.shadows
+        restored.whites = previous.whites; restored.blacks = previous.blacks
+        restored.midtones = previous.midtones; restored.dehaze = previous.dehaze; restored.toneCurve = previous.toneCurve
+        restored.blackPointRed = previous.blackPointRed; restored.blackPointGreen = previous.blackPointGreen; restored.blackPointBlue = previous.blackPointBlue
+        restored.whiteBalanceRed = previous.whiteBalanceRed; restored.whiteBalanceGreen = previous.whiteBalanceGreen; restored.whiteBalanceBlue = previous.whiteBalanceBlue
+        restored.temperature = previous.temperature; restored.tint = previous.tint; restored.vibrance = previous.vibrance; restored.saturation = previous.saturation
+        restored.hueSaturation = previous.hueSaturation; restored.subjectMask = previous.subjectMask
+        recipe = restored; beforeAutoLight = nil; autoLightMessage = "Auto undone."
+    }
+
+    private func autoLight() {
+        guard !autoLightWorking else { return }
+        autoLightWorking = true
+        autoLightMessage = "Analyzing photo and subject on this Mac…"
+        let requestID = asset.id, url = asset.sourceURL, bookmark = asset.bookmark
+        let startingRecipe = recipe
+        Task {
+            let suggestion = await Task.detached(priority: .userInitiated) { () -> AutoEnhanceResult? in
+                var stale = false
+                let resolved = bookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale) } ?? url
+                let access = resolved.startAccessingSecurityScopedResource()
+                defer { if access { resolved.stopAccessingSecurityScopedResource() } }
+                guard let image = try? PhotoRenderer.render(url: resolved, recipe: EditRecipe(), maximumDimension: 1200) else { return nil }
+                return AutoEnhanceResult.estimate(image)
+            }.value
+            autoLightWorking = false
+            guard asset.id == requestID else { return }
+            guard recipe == startingRecipe else { autoLightMessage = "Edits changed during analysis. Try Auto again."; return }
+            guard let suggestion else { autoLightMessage = "Could not analyze this photo."; return }
+            beforeAutoLight = recipe
+            var updated = recipe
+            suggestion.applying(to: &updated)
+            recipe = updated
+            showOriginal = false
+            if startingRecipe.subjectMask != nil {
+                autoLightMessage = "Auto applied; your existing subject mask was kept."
+            } else if suggestion.subject != nil {
+                autoLightMessage = "Auto applied with on-device subject detection."
+            } else {
+                autoLightMessage = "Auto applied using tone analysis; no reliable subject was detected."
+            }
+        }
+    }
+
     private func fixHazeCast() {
         guard !hazeCastWorking else { return }
         hazeCastWorking = true
         hazeCastMessage = "Analyzing this photo…"
-        let requestID = asset.id, url = asset.sourceURL, bookmark = asset.bookmark
+        let requestID = asset.id
+        let url = asset.sourceURL
+        let bookmark = asset.bookmark
         Task {
             let suggestion = await Task.detached(priority: .userInitiated) { () -> HazeCastSuggestion? in
                 var stale = false
@@ -1996,7 +2625,8 @@ private struct DevelopView: View {
             guard asset.id == requestID else { return }
             switch result {
             case .success(let detected):
-                recipe.subjectMask = detected.mask; recipe.eyeRegions = detected.animalEyeRegions
+                recipe.subjectMask = detected.mask
+                recipe.eyeRegions = detected.animalEyeRegions
                 recipe.eyeLight = 0; recipe.eyeClarity = 0
                 subjectMaskMessage = detected.animalEyeRegions.isEmpty ? "Subject mask ready. Animal eyes were not returned; use Paint eye area." : "Subject mask ready. Detected animal eye regions; Eye Light is off."
                 showOriginal = false
@@ -2005,72 +2635,38 @@ private struct DevelopView: View {
         }
     }
 
-    private func maskAdjustmentControl(_ title: String, keyPath: WritableKeyPath<SubjectMaskAdjustment, Double>, range: ClosedRange<Double>, defaultValue: Double) -> some View {
-        control(title, value: Binding(get: { recipe.subjectMask?[keyPath: keyPath] ?? defaultValue }, set: { value in
-            guard var adjustment = recipe.subjectMask else { return }
-            adjustment[keyPath: keyPath] = value; recipe.subjectMask = adjustment
+    private func beginEyeSelection() {
+        cropMode = false; subjectMaskBrushMode = false; retouchMode = nil
+        maskMode = nil; eyeBrushMode = true; showOriginal = false
+    }
+
+    private func localColorControl(_ title: String, keyPath: WritableKeyPath<LocalColorAdjustment, Double>, range: ClosedRange<Double>, defaultValue: Double) -> some View {
+        control(title, value: Binding(get: { (recipe.localColor ?? LocalColorAdjustment())[keyPath: keyPath] }, set: { value in
+            var local = recipe.localColor ?? LocalColorAdjustment()
+            local[keyPath: keyPath] = value
+            recipe.localColor = local
         }), range: range, defaultValue: defaultValue)
     }
 
-    @ViewBuilder private var toneDiagnosticsSection: some View {
-        if let toneAnalysis {
-            VStack(alignment: .leading, spacing: 7) {
-                Text("Tone diagnostics").font(.headline)
-                ToneHistogramView(analysis: toneAnalysis)
-                if toneAnalysis.warnings.isEmpty { Text("No tone warnings").font(.caption).foregroundStyle(.secondary) }
-                ForEach(toneAnalysis.warnings, id: \.self) { warning in
-                    Button(warning.title) { selectedToneWarning = selectedToneWarning == warning ? nil : warning }
-                        .buttonStyle(.bordered).controlSize(.small)
-                }
-                if let selectedToneWarning { toneWarningControl(selectedToneWarning) }
-                Text("These are correction hints; they never affect culling.").font(.caption2).foregroundStyle(.secondary)
-            }
-        }
-    }
-    @ViewBuilder private func toneWarningControl(_ warning: ToneWarningKind) -> some View {
-        switch warning {
-        case .liftedBlacks: control("Blacks", value: $recipe.blacks, range: -1...1, defaultValue: 0)
-        case .highlightCast:
-            control("Blue white balance", value: $recipe.whiteBalanceBlue, range: 0.75...1.25, defaultValue: 1)
-            control("Warmth", value: $recipe.temperature, range: -1200...1200, defaultValue: 0)
-        case .shadowCast: control("Blue black point", value: $recipe.blackPointBlue, range: -0.08...0.08, defaultValue: 0)
-        case .lowContrast: control("Contrast", value: $recipe.contrast, range: 0.7...1.5, defaultValue: 1)
-        case .clippedHighlights: control("Highlight recovery", value: Binding(get: { recipe.highlights }, set: { recipe.highlights = $0 }), range: 0...1, defaultValue: 0)
-        }
-    }
-    private func updateToneDiagnostics() {
-        guard let image = renderer.image, renderer.displayedID == asset.id, renderer.displayedOriginal == showOriginal else { return }
-        var rect = NSRect(origin: .zero, size: image.size)
-        guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
-        let requestID = asset.id, generation = UUID()
-        toneAnalysisGeneration = generation
-        Task {
-            let analysis = await Task.detached(priority: .utility) { ToneDiagnostics.analyze(cgImage) }.value
-            guard asset.id == requestID, toneAnalysisGeneration == generation else { return }
-            toneAnalysis = analysis
-        }
+    private func maskAdjustmentControl(_ title: String, keyPath: WritableKeyPath<SubjectMaskAdjustment, Double>, range: ClosedRange<Double>, defaultValue: Double) -> some View {
+        control(title, value: Binding(get: { recipe.subjectMask?[keyPath: keyPath] ?? defaultValue }, set: { value in
+            guard var adjustment = recipe.subjectMask else { return }
+            adjustment[keyPath: keyPath] = value
+            recipe.subjectMask = adjustment
+        }), range: range, defaultValue: defaultValue)
     }
 
-    private func applyLook(_ look: String) {
-        var next = EditRecipe()
-        switch look {
-        case "Portrait": next.contrast = 1.05; next.shadows = 0.15; next.temperature = 250; next.vibrance = 0.12; next.sharpening = 0.15
-        case "Landscape": next.contrast = 1.12; next.highlights = 0.15; next.shadows = 0.12; next.vibrance = 0.25; next.sharpening = 0.3
-        case "B&W": next.saturation = 0; next.contrast = 1.15; next.sharpening = 0.2
-        case "iPhone": next.contrast = 1.06; next.shadows = 0.18; next.vibrance = 0.16; next.temperature = 120
-        case "Pixel": next.contrast = 1.12; next.highlights = 0.16; next.shadows = 0.2; next.vibrance = 0.1
-        case "Sony": next.contrast = 1.05; next.vibrance = 0.1; next.saturation = 1.04; next.temperature = 80
-        default: break
-        }
-        recipe = next
+    /// Light sliders run from -100 to 100. Adding zero turns "-0" into "0".
+    private func lightControl(_ title: String, get: @escaping () -> Double, set: @escaping (Double) -> Void) -> some View {
+        control(title, value: Binding<Double>(get: { get().rounded() + 0 }, set: { set($0.rounded() + 0) }), range: -100...100, defaultValue: 0, digits: 0)
     }
 
-    private func control(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, defaultValue: Double) -> some View {
+    private func control(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, defaultValue: Double, digits: Int = 2) -> some View {
         VStack(alignment: .leading) {
             HStack {
                 Text(title)
                 Spacer()
-                Text(value.wrappedValue, format: .number.precision(.fractionLength(2))).monospacedDigit()
+                Text(value.wrappedValue, format: .number.precision(.fractionLength(digits))).monospacedDigit()
                 Button { value.wrappedValue = defaultValue } label: { Image(systemName: "arrow.counterclockwise") }
                     .buttonStyle(.plain).help("Reset \(title)").accessibilityLabel("Reset \(title)")
             }
@@ -2104,10 +2700,11 @@ private struct DevelopView: View {
             let nextRecipe = try photo.recipe()
             showOriginal = false
             hazeCastSuggestion = nil; hazeCastBaseRecipe = nil; hazeCastMessage = ""
-            beforeBeautify = nil; beautifyMessage = ""; photoExportMessage = ""; maskMode = nil
+            beforeBeautify = nil; beforeAutoLight = nil; autoLightMessage = ""; beautifyMessage = ""; photoExportMessage = ""; maskMode = nil
             retouchMode = nil; pendingRetouch.removeAll(); pendingRedo.removeAll(); retouchDonorID = nil
             editHistory.clear(); sliderHistoryStart = nil
             suppressHistoryFor = nextRecipe == recipe ? nil : nextRecipe
+            cropMode = false; chosenCrop = nextRecipe.crop
             asset = photo; recipe = nextRecipe
             DebugLog.record("Develop photo: \(photo.filename)")
         } catch { saveError = "Could not read this photo’s settings: \(error.localizedDescription)" }
@@ -2116,7 +2713,13 @@ private struct DevelopView: View {
         guard let index = assets.firstIndex(where: { $0.id == asset.id }), assets.indices.contains(index + offset) else { return }
         select(assets[index + offset])
     }
-    private func saveAndClose() { if persistRecipe() { DebugLog.record("Saved Develop: \(asset.filename)"); onDone() } }
+    /// Settings that could not be read must not be overwritten, so those photos close without saving.
+    private func leave() { if initialized { saveAndClose() } else { onDone(asset.id) } }
+    private func leaveToImport() {
+        guard !merger.isMerging, !exportingPhoto, !initialized || persistRecipe() else { return }
+        onImport(asset.id)
+    }
+    private func saveAndClose() { if persistRecipe() { DebugLog.record("Saved Develop: \(asset.filename)"); onDone(asset.id) } }
 }
 
 
@@ -2187,6 +2790,15 @@ private struct MaskDrawingOverlay: View {
                     path.move(to: first)
                     for point in points.dropFirst() { path.addLine(to: point) }
                     context.stroke(path, with: .color(.orange.opacity(0.8)), style: StrokeStyle(lineWidth: min(geometry.size.width, geometry.size.height) * 0.08, lineCap: .round, lineJoin: .round))
+                } else if let last = points.last, shape == .linearGradient {
+                    let dx = last.x - first.x, dy = last.y - first.y
+                    let length = max(1, hypot(dx, dy)), span = hypot(geometry.size.width, geometry.size.height)
+                    let perpendicular = CGPoint(x: -dy / length * span, y: dx / length * span)
+                    for center in [first, last] {
+                        path.move(to: CGPoint(x: center.x - perpendicular.x, y: center.y - perpendicular.y))
+                        path.addLine(to: CGPoint(x: center.x + perpendicular.x, y: center.y + perpendicular.y))
+                    }
+                    context.stroke(path, with: .color(.orange), lineWidth: 2)
                 } else if let last = points.last {
                     let rect = CGRect(x: min(first.x, last.x), y: min(first.y, last.y), width: abs(first.x - last.x), height: abs(first.y - last.y))
                     if shape == .oval { path.addEllipse(in: rect) } else { path.addRect(rect) }
@@ -2202,7 +2814,7 @@ private struct MaskDrawingOverlay: View {
                 else if points.count == 1 { points.append(current) } else { points[1] = current }
             }.onEnded { _ in
                 let normalized = points.map { MaskPoint(x: Double($0.x / max(1, geometry.size.width)), y: Double(1 - $0.y / max(1, geometry.size.height))) }
-                if shape == .brush || (normalized.count >= 2 && abs(normalized[0].x - normalized[1].x) > 0.01 && abs(normalized[0].y - normalized[1].y) > 0.01) { onFinish(normalized) }
+                if shape == .brush || (normalized.count >= 2 && (shape == .linearGradient ? hypot(normalized[0].x - normalized[1].x, normalized[0].y - normalized[1].y) > 0.01 : abs(normalized[0].x - normalized[1].x) > 0.01 && abs(normalized[0].y - normalized[1].y) > 0.01)) { onFinish(normalized) }
                 points = []
             })
         }.accessibilityLabel("Draw the lighting area on the photo")

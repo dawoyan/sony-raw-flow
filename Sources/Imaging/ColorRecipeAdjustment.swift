@@ -52,8 +52,15 @@ enum ColorRecipeAdjustment {
         let x = max(0, min(1, value))
         let black = max(-0.08, min(0.08, blacks * 0.08))
         let white = max(-0.15, min(0.15, whites * 0.18))
-        let denominator = max(0.5, 1 - black - white)
-        var y = max(0, min(1, (x - black) / denominator))
+        func smoothstep(_ low: Double, _ high: Double, _ value: Double) -> Double {
+            let t = max(0, min(1, (value - low) / (high - low)))
+            return t * t * (3 - 2 * t)
+        }
+        // Keep each endpoint adjustment confined to its own tonal range.
+        // A smooth transition avoids bands and keeps the mapping monotonic.
+        let blackWeight = 1 - smoothstep(0.05, 0.40, x)
+        let whiteWeight = smoothstep(0.60, 0.95, x)
+        var y = max(0, min(1, x - black * blackWeight + white * whiteWeight))
         y = pow(y, pow(2, -max(-1, min(1, midtones)) * 0.75))
         guard !points.isEmpty else { return y }
         let curve = ([ToneCurvePoint(input: 0, output: 0)] + points + [ToneCurvePoint(input: 1, output: 1)])

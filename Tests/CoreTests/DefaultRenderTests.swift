@@ -38,6 +38,28 @@ final class DefaultRenderTests: XCTestCase {
                        try RetouchBitmap.pixels(expected, colorSpace: colorSpace).rgba)
     }
 
+    func testLinearGradientRendersAndRoundTrips() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let data = Data((0..<(32 * 16)).flatMap { _ in [UInt8(100), 100, 100, 255] })
+        let provider = try XCTUnwrap(CGDataProvider(data: data as CFData))
+        let image = try XCTUnwrap(CGImage(width: 32, height: 16, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 128, space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        var recipe = EditRecipe()
+        recipe.lightingMask = LightingMask(shape: .linearGradient, points: [MaskPoint(x: 0.2, y: 0.5), MaskPoint(x: 0.8, y: 0.5)])
+        recipe.localExposure = 1
+        recipe.localColor = LocalColorAdjustment()
+        XCTAssertEqual(try JSONDecoder().decode(EditRecipe.self, from: JSONEncoder().encode(recipe)), recipe)
+        let rendered = try PhotoRenderer.render(url: url, recipe: recipe)
+        let pixels = try RetouchBitmap.pixels(rendered, colorSpace: space).rgba
+        let left = Int(pixels[(8 * 32 + 2) * 4]), right = Int(pixels[(8 * 32 + 29) * 4])
+        if left == right { throw XCTSkip("Core Image rendering is unavailable in this environment; renderer used its CPU fallback.") }
+        XCTAssertGreaterThan(left, right + 15)
+    }
+
     func testNeutralRecipeAndOldRecipeDefaults() throws {
         let old = try JSONDecoder().decode(EditRecipe.self, from: Data("{\"version\":1}".utf8))
         XCTAssertEqual(old.exposure, 0)

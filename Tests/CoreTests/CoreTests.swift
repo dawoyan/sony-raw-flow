@@ -287,27 +287,27 @@ import ImageIO
 import UniformTypeIdentifiers
 
 final class DevelopDirectionTests: XCTestCase {
-    func testAdditionalToneCurvesHaveExpectedDirectionAndEndpoints() {
-        func curve(_ coefficients: [CGFloat], _ x: CGFloat) -> CGFloat {
-            coefficients[0] + coefficients[1] * x + coefficients[2] * x * x + coefficients[3] * x * x * x
-        }
-        let lift = PhotoRenderer.tonalCoefficients(highlight: 1, shadow: 0)
-        let reduce = PhotoRenderer.tonalCoefficients(highlight: 0, shadow: -1)
-        for x: CGFloat in [0.1, 0.25, 0.5, 0.75, 0.9] {
-            XCTAssertGreaterThan(curve(lift, x), x)
-            XCTAssertLessThan(curve(reduce, x), x)
-        }
-        XCTAssertEqual(curve(lift, 0), 0, accuracy: 0.0001)
-        XCTAssertEqual(curve(lift, 1), 1, accuracy: 0.0001)
-        XCTAssertEqual(curve(reduce, 0), 0, accuracy: 0.0001)
-        XCTAssertEqual(curve(reduce, 1), 1, accuracy: 0.0001)
-        for (h, s) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-            let coefficients = PhotoRenderer.tonalCoefficients(highlight: h, shadow: s)
-            for x: CGFloat in [0.1, 0.25, 0.5, 0.75, 0.9] {
-                if h + s > 0 { XCTAssertGreaterThan(curve(coefficients, x), x) }
-                else { XCTAssertLessThan(curve(coefficients, x), x) }
+    func testHighlightsAndShadowsMoveTheirOwnTonesWithoutReversingOrder() {
+        func output(_ x: Double, _ h: Double, _ s: Double) -> Double { x * pow(2, ToneAdjustment.stops(luminance: x, highlights: h, shadows: s)) }
+        XCTAssertGreaterThan(output(0.01, 0, 1), 0.08)
+        XCTAssertLessThan(output(0.05, 0, -1), 0.002)
+        XCTAssertGreaterThan(output(0.6, 1, 0), 1)
+        XCTAssertLessThan(output(1, -1, 0), 0.5)
+        XCTAssertEqual(output(0.01, 1, 0), 0.01, accuracy: 0.001)
+        XCTAssertEqual(output(0.9, 0, 1), 0.9, accuracy: 0.05)
+        for h in [-1.0, -0.5, 0, 0.5, 1] { for s in [-1.0, -0.5, 0, 0.5, 1] {
+            var last = 0.0
+            for step in 1...200 {
+                let value = output(4 * pow(Double(step) / 200, 3), h, s)
+                XCTAssertGreaterThanOrEqual(value, last); last = value
             }
+        } }
+    }
+    func testExposureScaleRoundTrips() {
+        for percent in [-100.0, -40, 0, 15, 100] {
+            XCTAssertEqual(LightScale.percent(exposure: LightScale.exposure(percent: percent)), percent, accuracy: 1e-6)
         }
+        XCTAssertEqual(LightScale.exposure(percent: 100), 10)
     }
     func testOldHighlightAdjustmentKeepsItsStoredValue() throws {
         let data = Data("{\"version\":1,\"highlights\":0.4}".utf8)
@@ -318,6 +318,35 @@ final class DevelopDirectionTests: XCTestCase {
 }
 
 final class RenderTests: XCTestCase {
+    /// Bright near-white snow must stay near-white, and exposure must reach both ends.
+    func testLightSlidersKeepHueAndReachWhiteAndBlack() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var bytes = [UInt8](repeating: 255, count: 16 * 16 * 4)
+        for i in 0..<256 {
+            let color: [UInt8] = i % 16 < 8 ? [205, 203, 228] : [0, 0, 0]
+            for c in 0..<3 { bytes[i * 4 + c] = color[c] }
+        }
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try RetouchBitmap.image(RetouchPixels(width: 16, height: 16, rgba: bytes), colorSpace: space), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        func render(_ edit: (inout EditRecipe) -> Void) throws -> [UInt8] {
+            var recipe = EditRecipe(); edit(&recipe)
+            return try RetouchBitmap.pixels(PhotoRenderer.render(url: url, recipe: recipe), colorSpace: space).rgba
+        }
+        let snow = (8 * 16 + 3) * 4
+        let bright = try render { $0.exposure = 2; $0.highlights = -1; $0.shadows = 1 }
+        for c in 0..<3 { XCTAssertGreaterThan(bright[snow + c], 250) }
+        let recovered = try render { $0.highlights = 1 }
+        XCTAssertLessThan(recovered[snow], 190); XCTAssertGreaterThan(recovered[snow], 90)
+        XCTAssertGreaterThanOrEqual(recovered[snow + 2], recovered[snow + 1])
+        let white = try render { $0.exposure = 10 }, black = try render { $0.exposure = -10 }
+        for i in stride(from: 0, to: white.count, by: 4) { for c in 0..<3 {
+            XCTAssertGreaterThanOrEqual(white[i + c], 254); XCTAssertLessThanOrEqual(black[i + c], 1)
+        } }
+    }
+
     func testRenderingRecipeChangesPixelsWithoutChangingSource() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
         defer { try? FileManager.default.removeItem(at: url) }
