@@ -60,6 +60,22 @@ final class DefaultRenderTests: XCTestCase {
         XCTAssertGreaterThan(left, right + 15)
     }
 
+    func testBlackCorrectionDoesNotRaiseDarkPixels() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let data = Data((0..<64).flatMap { i -> [UInt8] in let v = UInt8(16 + i); return [v, v, v, 255] })
+        let provider = try XCTUnwrap(CGDataProvider(data: data as CFData))
+        let image = try XCTUnwrap(CGImage(width: 8, height: 8, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 32, space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(writer, image, nil); XCTAssertTrue(CGImageDestinationFinalize(writer))
+        let before = try RetouchBitmap.pixels(PhotoRenderer.render(url: url, recipe: EditRecipe()), colorSpace: space).rgba
+        var recipe = EditRecipe(); recipe.blackPointRed = -0.01; recipe.blackPointGreen = -0.01; recipe.blackPointBlue = -0.01
+        let after = try RetouchBitmap.pixels(PhotoRenderer.render(url: url, recipe: recipe), colorSpace: space).rgba
+        for i in stride(from: 0, to: before.count, by: 4) { for c in 0..<3 { XCTAssertLessThanOrEqual(after[i+c], before[i+c]) } }
+        XCTAssertLessThan(after[0], before[0])
+    }
+
     func testNeutralRecipeAndOldRecipeDefaults() throws {
         let old = try JSONDecoder().decode(EditRecipe.self, from: Data("{\"version\":1}".utf8))
         XCTAssertEqual(old.exposure, 0)

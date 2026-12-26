@@ -70,9 +70,12 @@ final class ColorRecipeTests: XCTestCase {
             rgba[i] = color.0; rgba[i + 1] = color.1; rgba[i + 2] = color.2
         } }
         let suggestion = try XCTUnwrap(HazeCastAnalyzer.estimate(width: 64, height: 64, rgba: rgba))
-        XCTAssertGreaterThan(suggestion.blackOffsetsLinear.2, suggestion.blackOffsetsLinear.0)
+        XCTAssertLessThan(suggestion.blackOffsetsLinear.2, suggestion.blackOffsetsLinear.0)
         XCTAssertLessThan(suggestion.whiteBalanceGains.2, 1)
         XCTAssertFalse(suggestion.skipped)
+        XCTAssertLessThanOrEqual(suggestion.blackOffsetsLinear.0, 0)
+        XCTAssertLessThanOrEqual(suggestion.blackOffsetsLinear.1, 0)
+        XCTAssertLessThanOrEqual(suggestion.blackOffsetsLinear.2, 0)
         var recipe = EditRecipe()
         suggestion.applying(to: &recipe, strength: 1)
         XCTAssertEqual(recipe.blackPointBlue, suggestion.blackOffsetsLinear.2)

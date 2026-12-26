@@ -119,7 +119,7 @@ public enum HazeCastAnalyzer {
         let reason = neutralCount < 24 ? "Lifted blacks; no neutral highlight patch, so white balance and channel-specific black correction were skipped" : (rawB > rawR + 0.006 || rawB > rawG + 0.006 ? "Lifted blacks, blue shadows; neutral highlights provide white-balance evidence" : "Lifted blacks; neutral highlight evidence is available")
         let whiteRoom = max(0, min(0.75, (0.88 - luma99) * 3.0))
         let whiteAmount = neutralCount >= 24 ? whiteRoom : 0
-        return HazeCastSuggestion(blackOffsetsLinear: (rawR, rawG, rawB), whiteBalanceGains: gains, whites: whiteAmount, reason: reason, confidence: confidence, skipped: false)
+        return HazeCastSuggestion(blackOffsetsLinear: (-rawR, -rawG, -rawB), whiteBalanceGains: gains, whites: whiteAmount, reason: reason, confidence: confidence, skipped: false)
     }
 
     private static func linear(_ value: Double) -> Double {

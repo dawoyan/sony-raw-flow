@@ -123,9 +123,9 @@ public enum PhotoRenderer {
             if recipe.exposure >= 10 { bytes[i] = 255; bytes[i+1] = 255; bytes[i+2] = 255; continue }
             if recipe.exposure <= -10 { bytes[i] = 0; bytes[i+1] = 0; bytes[i+2] = 0; continue }
             var rgb = (linear(Double(bytes[i]) / 255), linear(Double(bytes[i+1]) / 255), linear(Double(bytes[i+2]) / 255))
-            rgb.0 = max(0, (rgb.0 + recipe.blackPointRed) * recipe.whiteBalanceRed * exposure)
-            rgb.1 = max(0, (rgb.1 + recipe.blackPointGreen) * recipe.whiteBalanceGreen * exposure)
-            rgb.2 = max(0, (rgb.2 + recipe.blackPointBlue) * recipe.whiteBalanceBlue * exposure)
+            rgb.0 = max(0, (rgb.0 * recipe.whiteBalanceRed + recipe.blackPointRed) * exposure)
+            rgb.1 = max(0, (rgb.1 * recipe.whiteBalanceGreen + recipe.blackPointGreen) * exposure)
+            rgb.2 = max(0, (rgb.2 * recipe.whiteBalanceBlue + recipe.blackPointBlue) * exposure)
             let luma = 0.2126*rgb.0 + 0.7152*rgb.1 + 0.0722*rgb.2
             let shadowMask = pow(max(0, 1 - min(1, luma / 0.75)), 2)
             let highlightMask = pow(max(0, min(1, (luma - 0.35) / 0.65)), 2)
