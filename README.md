@@ -150,3 +150,7 @@ Exports are named by capture date and first tag, such as `2026-12-23_11-26-48_do
 ### Render and export failures
 
 Exports and previews report rendering errors instead of silently omitting edits. RAW rendering requires a working CIRAWFilter decoder; an embedded preview is not substituted. Failed files are reported individually during batch export.
+
+### Batch focus suggestions
+
+Analyze photos combines exposure checks with SmartCull focus review and groups photos taken within three seconds when their perceptual fingerprints are similar. The best frame is a provisional suggestion based on exposure, focus review and preview sharpness. The app does not automatically reject or delete anything. Similarity and focus can be wrong, especially with moving subjects; review the suggested group. Sharpness scores use previews and are not full-resolution focus measurements.

@@ -466,17 +466,16 @@ public struct ContentView: View {
         busy = true; analysisRunning = true; cancelAnalysis = false
         Task {
             var failures = 0, processed = 0
+            var observations: [BatchCullObservation] = []
             defer { busy = false; analysisRunning = false }
             for asset in items {
                 if cancelAnalysis { break }
                 exportStatus = "Analyzing \(processed + failures + 1) of \(items.count): \(asset.filename)"
                 let url = asset.sourceURL, bookmark = asset.bookmark
                 do {
-                    let result = try await Task.detached(priority: .utility) { try CullAnalyzer.analyze(url: url, bookmark: bookmark) }.value
-                    let reasons = result.tags.joined(separator: "|")
-                    if asset.cullReasons != reasons { asset.cullReviewed = false }
-                    asset.cullReasons = reasons
-                    try context.save()
+                    let id = asset.id, date = asset.captureDate
+                    let result = try await Task.detached(priority: .utility) { try BatchCull.analyze(id: id, url: url, bookmark: bookmark, date: date) }.value
+                    observations.append(result)
                     processed += 1
                 } catch {
                     context.rollback()
@@ -484,6 +483,14 @@ public struct ContentView: View {
                     DebugLog.lastError = "Analysis of \(url.lastPathComponent): \(error.localizedDescription)"
                 }
             }
+            let suggestions = BatchCull.suggestions(observations)
+            for asset in items {
+                guard let tags = suggestions[asset.id] else { continue }
+                let reasons = tags.joined(separator: "|")
+                if asset.cullReasons != reasons { asset.cullReviewed = false }
+                asset.cullReasons = reasons
+            }
+            do { try context.save() } catch { context.rollback(); failures += 1; DebugLog.lastError = error.localizedDescription }
             let flagged = assets.filter { !($0.cullReasons ?? "").isEmpty && $0.cullReviewed != true }.count
             exportStatus = "\(cancelAnalysis ? "Stopped." : "Analysis complete.") Analyzed \(processed); \(flagged) need review; \(failures) could not be analyzed."
             if failures > 0 { errorMessage = "\(failures) photo(s) could not be analyzed. Check that the files and drives are available. See Help → Copy Debug Info for the most recent error." }
