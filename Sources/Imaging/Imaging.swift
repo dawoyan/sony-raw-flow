@@ -276,7 +276,7 @@ public enum PhotoRenderer {
             output = try exposureBlend(output, mask: mask, ev: min(2, recipe.eyeLight))
         }
         if recipe.teethWhitening > 0 && !recipe.teethRegions.isEmpty {
-            output = try TeethWhitening.apply(output, region: regionMask(recipe.teethRegions, bounds: output.extent), amount: recipe.teethWhitening)
+            output = try TeethWhitening.apply(output, regions: recipe.teethRegions, amount: recipe.teethWhitening)
         }
         if recipe.cornerExposure != 0 {
             let bounds = output.extent

@@ -4,9 +4,18 @@ Notable changes to RawFlow, newest first. Earlier work is recorded in the git hi
 
 ## Unreleased
 
+### 2026-12-26: Teeth and eyes fixes
+
+**Status:** builds, and checked in the app on a group photo: real teeth brightened, a finger over a mouth and closed lips left alone. The test totals for this build are not recorded here.
+
+- Teeth are found by comparing them with the person's own skin. The first version missed a clear smile in a dark photo and brightened a finger held in front of another person's mouth.
+- A mouth covered by a hand is skipped.
+- Automatic eye light, eye clarity and teeth whitening are stronger.
+- Photos saved with the first version keep their other edits, but need **Enhance faces** again for teeth.
+
 ### 2026-12-26: Portrait look and contrast
 
-**Status:** `swift test` passed (99 tests, 0 failures, 6 skipped). Portrait was checked in the app on a dark portrait, and Enhance faces on a group photo with one open smile.
+**Status:** `swift test` passed (99 tests, 0 failures, 6 skipped). Portrait was checked in the app on a dark portrait, and Enhance faces on a group photo, where the eyes were right but the teeth were not (fixed above).
 
 #### Changed
 

@@ -7,6 +7,7 @@ import Core
 public struct SkinTone: Sendable, Equatable {
     public let luminance: Double
     public let blueToGreen: Double
+    public let redToGreen: Double
 
     /// Skin of any tone reflects less blue than green. Close to equal means the light is blue.
     public var blueGain: Double {
@@ -16,8 +17,8 @@ public struct SkinTone: Sendable, Equatable {
     /// Stops this face can be brightened before it starts to lose detail.
     public var headroom: Double { max(0, log2(0.45 / max(0.001, luminance))) }
 
-    public init(luminance: Double, blueToGreen: Double) {
-        self.luminance = luminance; self.blueToGreen = blueToGreen
+    public init(luminance: Double, blueToGreen: Double, redToGreen: Double = 1.9) {
+        self.luminance = luminance; self.blueToGreen = blueToGreen; self.redToGreen = redToGreen
     }
 
     /// `face` uses Vision's normalized coordinates, with the origin at the bottom left.
@@ -40,7 +41,7 @@ public struct SkinTone: Sendable, Equatable {
             let v = Double(value) / 255
             return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
         }
-        var lumas: [Double] = [], ratios: [Double] = []
+        var lumas: [Double] = [], ratios: [Double] = [], reds: [Double] = []
         for y in top..<bottom { for x in left..<right {
             let i = (y * width + x) * 4
             guard max(rgba[i], rgba[i+1], rgba[i+2]) < 250 else { continue }
@@ -48,10 +49,10 @@ public struct SkinTone: Sendable, Equatable {
             let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
             // Eyes, brows and shadows are dark or not reddish.
             guard luma > 0.01, r > g * 1.08 else { continue }
-            lumas.append(luma); ratios.append(b / max(1e-6, g))
+            lumas.append(luma); ratios.append(b / max(1e-6, g)); reds.append(r / max(1e-6, g))
         } }
         guard lumas.count >= 64, lumas.count * 5 >= (right - left) * (bottom - top) else { return nil }
-        lumas.sort(); ratios.sort()
-        return SkinTone(luminance: lumas[lumas.count / 2], blueToGreen: ratios[ratios.count / 2])
+        lumas.sort(); ratios.sort(); reds.sort()
+        return SkinTone(luminance: lumas[lumas.count / 2], blueToGreen: ratios[ratios.count / 2], redToGreen: reds[reds.count / 2])
     }
 }

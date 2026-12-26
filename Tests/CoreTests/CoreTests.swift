@@ -17,11 +17,18 @@ final class CoreTests: XCTestCase {
         recipe.faceBrightness = 0.2
         recipe.eyeClarity = 0.3
         recipe.teethWhitening = 0.5
-        recipe.teethRegions = [FaceRegion(x: 0.3, y: 0.3, width: 0.06, height: 0.02)]
+        recipe.teethRegions = [TeethRegion(area: FaceRegion(x: 0.3, y: 0.3, width: 0.06, height: 0.02), skinRedness: 1.8)]
         recipe.eyeRegions = [FaceRegion(x: 0.3, y: 0.4, width: 0.05, height: 0.03)]
         recipe.faceRegions = [FaceRegion(x: 0.2, y: 0.3, width: 0.25, height: 0.3)]
         let decoded = try JSONDecoder().decode(EditRecipe.self, from: JSONEncoder().encode(recipe))
         XCTAssertEqual(decoded, recipe)
+    }
+
+    func testRecipeWithFirstTeethFormatStillLoads() throws {
+        let data = Data("{\"version\":1,\"exposure\":0.5,\"teethRegions\":[{\"x\":0.1,\"y\":0.1,\"width\":0.1,\"height\":0.1}],\"teethWhitening\":0.5}".utf8)
+        let recipe = try JSONDecoder().decode(EditRecipe.self, from: data)
+        XCTAssertEqual(recipe.exposure, 0.5)
+        XCTAssertTrue(recipe.teethRegions.isEmpty)
     }
 
     func testLightingRecipeRoundTrip() throws {

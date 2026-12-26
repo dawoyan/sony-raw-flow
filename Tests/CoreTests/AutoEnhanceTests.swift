@@ -69,7 +69,7 @@ final class AutoEnhanceTests: XCTestCase {
         let face = FaceRegion(x: 0.4, y: 0.4, width: 0.2, height: 0.3)
         func portrait(_ skin: SkinTone) -> EditRecipe {
             var recipe = EditRecipe()
-            suggestion.applyingPortrait(to: &recipe, detail: PortraitDetail(faces: [face], eyes: [face], teeth: [face], skin: skin))
+            suggestion.applyingPortrait(to: &recipe, detail: PortraitDetail(faces: [face], eyes: [face], teeth: [TeethRegion(area: face, skinRedness: 1.9)], skin: skin))
             return recipe
         }
         let cold = portrait(SkinTone(luminance: 0.3, blueToGreen: 1))
@@ -84,19 +84,36 @@ final class AutoEnhanceTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(natural.subjectMask).exposure, 0.8)
     }
 
-    func testOnlyAnOpenMouthHasTeeth() throws {
-        let face = FaceRegion(x: 0.2, y: 0.4, width: 0.2, height: 0.3)
-        func mouth(height: Double) -> [MaskPoint] { [MaskPoint(x: 0.3, y: 0.2), MaskPoint(x: 0.7, y: 0.2), MaskPoint(x: 0.5, y: 0.2 + height)] }
-        XCTAssertNil(BeautifyAnalyzer.mouthOpening(mouth(height: 0.01), face: face, aspect: 1.5))
-        let open = try XCTUnwrap(BeautifyAnalyzer.mouthOpening(mouth(height: 0.1), face: face, aspect: 1.5))
-        XCTAssertEqual(open.x, 0.26, accuracy: 1e-9)
-        XCTAssertEqual(open.width, 0.08, accuracy: 1e-9)
+    /// Colors measured in a dark photo where a fixed limit missed real teeth.
+    func testTeethAreFoundInADarkMouthButNotOnClosedLips() throws {
+        let width = 60, height = 40
+        let mouth = FaceRegion(x: 0.1, y: 0.1, width: 0.8, height: 0.8)
+        let skin = SkinTone(luminance: 0.14, blueToGreen: 1.06, redToGreen: 2.13)
+        func image(teeth: Bool) -> [UInt8] {
+            var rgba = [UInt8](repeating: 255, count: width * height * 4)
+            for y in 0..<height { for x in 0..<width {
+                let color: [UInt8] = teeth && (16..<24).contains(y) ? [84, 74, 74] : [100, 50, 60]
+                for c in 0..<3 { rgba[(y * width + x) * 4 + c] = color[c] }
+            } }
+            return rgba
+        }
+        let found = try XCTUnwrap(TeethWhitening.find(width: width, height: height, rgba: image(teeth: true), mouth: mouth, skin: skin))
+        XCTAssertEqual(found.area, mouth)
+        XCTAssertEqual(found.skinRedness, 2.13)
+        XCTAssertNil(TeethWhitening.find(width: width, height: height, rgba: image(teeth: false), mouth: mouth, skin: skin))
     }
 
-    func testWhiteningPicksTeethNotLips() {
-        XCTAssertGreaterThan(TeethWhitening.weight(red: 0.5, green: 0.4, blue: 0.27), 0.9)
-        XCTAssertLessThan(TeethWhitening.weight(red: 0.45, green: 0.1, blue: 0.1), 0.05)
-        XCTAssertLessThan(TeethWhitening.weight(red: 0.01, green: 0.008, blue: 0.008), 0.05)
+    func testAHandOverTheMouthIsNotTeeth() {
+        let mouth = FaceRegion(x: 0.4, y: 0.4, width: 0.1, height: 0.05)
+        XCTAssertTrue(PortraitDetail.overlaps(CGRect(x: 0.45, y: 0.3, width: 0.1, height: 0.2), mouth))
+        XCTAssertFalse(PortraitDetail.overlaps(CGRect(x: 0.6, y: 0.3, width: 0.1, height: 0.2), mouth))
+    }
+
+    func testWhiteningPicksTeethNotLipsOrSkin() {
+        XCTAssertGreaterThan(TeethWhitening.weight(red: 0.5, green: 0.4, blue: 0.27, skin: 1.9), 0.9)
+        XCTAssertLessThan(TeethWhitening.weight(red: 0.45, green: 0.1, blue: 0.1, skin: 1.9), 0.05)
+        XCTAssertLessThan(TeethWhitening.weight(red: 0.38, green: 0.2, blue: 0.15, skin: 1.9), 0.05)
+        XCTAssertLessThan(TeethWhitening.weight(red: 0.004, green: 0.004, blue: 0.004, skin: 1.9), 0.05)
     }
 
     func testSkinToneIsMeasuredInsideTheFace() throws {

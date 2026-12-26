@@ -72,23 +72,50 @@ public struct AutoEnhanceResult: Sendable {
 public struct PortraitDetail: Sendable {
     public let faces: [FaceRegion]
     public let eyes: [FaceRegion]
-    public let teeth: [FaceRegion]
+    public let teeth: [TeethRegion]
     public let skin: SkinTone?
 
     /// Gentle eye and teeth settings; every amount has a slider.
     public func enhanceFaces(in recipe: inout EditRecipe, smoothing: Double) {
         recipe.faceRegions = faces; recipe.faceSmoothing = smoothing
         recipe.eyeRegions = eyes
-        recipe.eyeClarity = eyes.isEmpty ? 0 : 0.3; recipe.eyeLight = eyes.isEmpty ? 0 : 0.2
-        recipe.teethRegions = teeth; recipe.teethWhitening = teeth.isEmpty ? 0 : 0.5
+        recipe.eyeClarity = eyes.isEmpty ? 0 : 0.5; recipe.eyeLight = eyes.isEmpty ? 0 : 0.4
+        recipe.teethRegions = teeth; recipe.teethWhitening = teeth.isEmpty ? 0 : 0.6
     }
 
     /// Nil when no face is found. Everything runs on this Mac.
     public static func detect(in image: CGImage) -> PortraitDetail? {
         let request = VNDetectFaceLandmarksRequest()
         guard (try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])) != nil else { return nil }
-        let found = BeautifyAnalyzer.regions(request.results ?? [], aspect: Double(image.width) / Double(max(1, image.height)))
-        guard let main = found.faces.max(by: { $0.width * $0.height < $1.width * $1.height }) else { return nil }
-        return PortraitDetail(faces: found.faces, eyes: found.eyes, teeth: found.teeth, skin: SkinTone.measure(image, face: main))
+        let found = BeautifyAnalyzer.regions(request.results ?? [])
+        let skins = found.faces.map { SkinTone.measure(image, face: $0) }
+        guard let main = found.faces.indices.max(by: { found.faces[$0].width * found.faces[$0].height < found.faces[$1].width * found.faces[$1].height }) else { return nil }
+        let candidates = found.faces.indices.compactMap { index -> TeethRegion? in
+            guard let mouth = found.mouths[index], let skin = skins[index] else { return nil }
+            return TeethWhitening.find(image, mouth: mouth, skin: skin)
+        }
+        // Vision still places a mouth behind a hand, and fingers can pass for teeth.
+        let hands = candidates.isEmpty ? [] : handAreas(in: image)
+        let teeth = candidates.filter { region in !hands.contains { overlaps($0, region.area) } }
+        return PortraitDetail(faces: found.faces, eyes: found.eyes, teeth: teeth, skin: skins[main])
+    }
+
+    static func overlaps(_ hand: CGRect, _ mouth: FaceRegion) -> Bool {
+        hand.intersects(CGRect(x: mouth.x, y: mouth.y, width: mouth.width, height: mouth.height))
+    }
+
+    private static func handAreas(in image: CGImage) -> [CGRect] {
+        let request = VNDetectHumanHandPoseRequest()
+        request.maximumHandCount = 12
+        guard (try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])) != nil else { return [] }
+        return (request.results ?? []).compactMap { hand in
+            guard let joints = try? hand.recognizedPoints(.all) else { return nil }
+            let points = joints.values.filter { $0.confidence > 0.2 }.map(\.location)
+            let xs = points.map(\.x), ys = points.map(\.y)
+            guard points.count >= 3, let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() else { return nil }
+            // Joints run through the middle of the fingers, so allow for their thickness.
+            let margin = max(maxX - minX, maxY - minY) * 0.12
+            return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY).insetBy(dx: -margin, dy: -margin)
+        }
     }
 }

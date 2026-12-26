@@ -18,6 +18,13 @@ public struct FaceRegion: Codable, Hashable, Sendable {
     }
 }
 
+/// A mouth with visible teeth, and how red (red over green, linear sRGB) that person's skin is.
+public struct TeethRegion: Codable, Hashable, Sendable {
+    public var area: FaceRegion
+    public var skinRedness: Double
+    public init(area: FaceRegion, skinRedness: Double) { self.area = area; self.skinRedness = skinRedness }
+}
+
 public struct MaskPoint: Codable, Hashable, Sendable {
     public var x: Double
     public var y: Double
@@ -164,7 +171,7 @@ public struct EditRecipe: Codable, Hashable, Sendable {
     public var faceBrightness: Double = 0
     public var eyeClarity: Double = 0
     public var eyeLight: Double = 0
-    public var teethRegions: [FaceRegion] = []
+    public var teethRegions: [TeethRegion] = []
     public var teethWhitening: Double = 0
     public var cornerExposure: Double = 0
     public var localExposure: Double = 0
@@ -223,7 +230,8 @@ public struct EditRecipe: Codable, Hashable, Sendable {
         faceBrightness = try c.decodeIfPresent(Double.self, forKey: .faceBrightness) ?? 0
         eyeClarity = try c.decodeIfPresent(Double.self, forKey: .eyeClarity) ?? 0
         eyeLight = try c.decodeIfPresent(Double.self, forKey: .eyeLight) ?? 0
-        teethRegions = try c.decodeIfPresent([FaceRegion].self, forKey: .teethRegions) ?? []
+        // The first version saved plain areas that could be fingers; those are dropped.
+        teethRegions = (try? c.decodeIfPresent([TeethRegion].self, forKey: .teethRegions)) ?? []
         teethWhitening = try c.decodeIfPresent(Double.self, forKey: .teethWhitening) ?? 0
         cornerExposure = try c.decodeIfPresent(Double.self, forKey: .cornerExposure) ?? 0
         localExposure = try c.decodeIfPresent(Double.self, forKey: .localExposure) ?? 0
